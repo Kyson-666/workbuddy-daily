@@ -38,6 +38,12 @@ type Config struct {
 
 	LogRequests bool // LOG_REQUESTS=1 时打印每个请求，用于排查反代
 
+	// 日志文件：stdout 之外双写一份到数据目录，按天切割（checkin-YYYY-MM-DD.log）。
+	// 默认开启 —— NAS 上排查 DuMate 登录/掉线不能再只靠 docker logs（容器重建即丢失）。
+	LogDir      string // 日志目录，默认 <DATA_DIR>/logs
+	LogKeepDays int    // 保留天数（含今天），默认 14；0 = 不清理
+	LogFileOff  bool   // LOG_FILE=off/0/false/no 时关闭文件日志，只写容器日志
+
 	ExtDir string // DuMate 扩展包托管目录（容器内），默认 /data/extension
 }
 
@@ -137,6 +143,24 @@ func loadConfig() (*Config, error) {
 	cfg.Schedules = dedupeSlots(append(cfg.Schedules, cfg.DuMateKeepaliveSlots...))
 
 	cfg.LogRequests = os.Getenv("LOG_REQUESTS") == "1"
+
+	// 日志文件落盘。目录默认跟在数据目录后面（compose 挂了卷就能在 NAS 上直接看），
+	// LOG_FILE=off/0/false/no 可整体关掉，只保留容器日志。
+	cfg.LogFileOff = isFalsyEnv(os.Getenv("LOG_FILE"))
+	cfg.LogDir = envOr("LOG_DIR", filepath.Join(cfg.DataDir, "logs"))
+	if !filepath.IsAbs(cfg.LogDir) {
+		if abs, err := filepath.Abs(cfg.LogDir); err == nil {
+			cfg.LogDir = abs
+		}
+	}
+	cfg.LogKeepDays = 14
+	if raw := strings.TrimSpace(os.Getenv("LOG_KEEP_DAYS")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("LOG_KEEP_DAYS 需要是非负整数（0 = 保留全部不清理），当前 %q", raw)
+		}
+		cfg.LogKeepDays = n
+	}
 
 	// DuMate 扩展包托管目录：镜像内置初始版本，宿主 volume 持久化，替换文件即可更新扩展
 	cfg.ExtDir = envOr("DUMATE_EXTENSION_DIR", filepath.Join(cfg.DataDir, "extension"))

@@ -142,6 +142,8 @@ docker run -d --name checkin --restart unless-stopped \
 
 ---
 
+---
+
 ## 四、签到与定时任务
 
 - **立即签到**：只跑当前标签页；**全部签到**：所有平台一起跑
@@ -230,6 +232,9 @@ DUMATE_KEEPALIVE_REFRESH_TOKEN=1                              # off/0/false/no =
 | `DUMATE_KEEPALIVE_SLOTS` | `00:05,04:05,08:05,12:05,16:05,20:05` | DuMate 专属会话保活时间点（每 4 小时一次）；`off` = 关闭；只影响 DuMate |
 | `DUMATE_KEEPALIVE_REFRESH_TOKEN` | `1` | 保活时是否顺带用 cookie 换 app token（对齐 buddy-proxy 不掉线的机制）；`off`/`0`/`false`/`no` 关掉 |
 | `LOG_REQUESTS` | 空 | 填 `1` 打印每个请求的方法/路径/状态码，排查反代用 |
+| `LOG_DIR` | `<DATA_DIR>/logs` | 日志文件目录（compose 场景即宿主 `./data/logs`） |
+| `LOG_FILE` | 空（开启） | 填 `off` / `0` / `false` / `no` 关掉文件日志，只写容器日志 |
+| `LOG_KEEP_DAYS` | `14` | 日志文件保留天数（含今天）；`0` = 全部保留不清理 |
 | `TZ` | `Asia/Shanghai` | 影响「今天」的判定与定时时间 |
 
 高级项（一般不用动）：`TRAE_CALLBACK_HOST` / `TRAE_CALLBACK_PORT`，改动后回调地址随之变化，自动回调可能失效。
@@ -237,6 +242,22 @@ DUMATE_KEEPALIVE_REFRESH_TOKEN=1                              # off/0/false/no =
 > `CRON_SCHEDULE=off` 可以显式关掉定时签到；留空则等同于没配，回落到默认的 `08:10,00:20`。
 > 保活刷新是独立开关，配了 `KEEPALIVE_DAYS` 就会把自己的时间点加进定时任务里。
 > DuMate 会话保活默认开启（换 app token + 只读查签到状态），`DUMATE_KEEPALIVE_SLOTS=off` 可关。
+
+### 日志文件（默认开启）
+
+所有日志（启动横幅、签到结果、DuMate 登录握手与会话保活、访问日志）在写 `docker logs`
+的同时，**再双写一份到数据目录**：`<DATA_DIR>/logs/checkin-YYYY-MM-DD.log`，按天切割、
+追加写入（重启不清空），默认保留 14 天，跨天自动清理更早的文件。compose 场景就是宿主
+`./data/logs/`，容器重建、镜像升级都不会丢。
+
+```bash
+ls -l ./data/logs/
+tail -f ./data/logs/checkin-$(date +%F).log
+```
+
+日期按 `TZ`（默认 Asia/Shanghai）计算，与定时签到同一套时区。`LOG_FILE=off` 可整体关掉，
+`LOG_KEEP_DAYS=0` 表示只切割不清理。文件写不进去（只读卷、磁盘满）时自动降级为「仅容器日志」
+并在启动日志里提示，不影响签到功能。
 
 ---
 
@@ -364,15 +385,15 @@ go build -o checkin . && ADMIN_TOKEN=dev DATA_DIR=./data ./checkin
 | POST | `/cron` | 定时入口，口令走 `X-Cron-Secret` 或 `?key=` |
 | GET | `/authorize` · `/oauth/callback` | Trae 授权回调（自动入库，无需口令） |
 
-每个平台都有一套 `/<key>/api/...`，`<key>` 取 `trae` / `wb` / `qoder`：
+每个平台都有一套 `/<key>/api/...`，`<key>` 取 `trae` / `wb` / `qoder` / `dumate`：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/<key>/api/list` | 账号列表（含 tag / tone / 指标 / 上次运行 / 上次续期） |
 | POST | `/<key>/api/run` | 单个平台签到（`?force=1` 强制） |
-| POST | `/<key>/api/login/start` | 发起登录，返回 `handle`（含 id、授权页地址、轮询间隔） |
+| POST | `/<key>/api/login/start` | 发起登录，返回 `handle`（含 id、授权页地址） |
 | GET | `/<key>/api/login/poll?id=` | 轮询登录结果：`pending` / `ok` / `expired` / `error` |
-| POST | `/<key>/api/login/claim` | 粘贴回调地址兜底（仅 Trae 这类 `callback` 形态） |
+| POST | `/<key>/api/login/claim` | 登录凭据回传（Trae 粘贴回调兜底 / DuMate 扩展回传 cookie） |
 | POST | `/<key>/api/remove` | 删除账号 |
 | POST | `/<key>/api/rename` | 改备注 |
 
@@ -400,6 +421,7 @@ go build -o checkin . && ADMIN_TOKEN=dev DATA_DIR=./data ./checkin
 | 定时没跑 | 看日志 `定时签到已启用`；确认 `CRON_SCHEDULE` 是北京时间 `HH:MM` |
 | 反向代理访问 404 | 先 `curl -sI http://127.0.0.1:17388/` 确认容器本身是 200，再查反代的主机名/端口；打开 `LOG_REQUESTS=1` 看请求到底有没有进来 |
 | 想确认时区对不对 | 看 `docker logs` 行首的时间戳是否为北京时间 |
+| 想看历史日志 / 容器重建后追溯 | 直接看数据目录里的 `logs/checkin-YYYY-MM-DD.log`（双写落盘，按天切割保留 14 天） |
 
 ---
 
@@ -422,6 +444,19 @@ git fetch upstream && git diff upstream/main -- upstream/worker.js
 ## 版本历史
 
 版本号与 git tag 同名，同一条命令可核对：`docker run --rm ghcr.io/kyson-666/workbuddy-daily:v1.0.1` 的启动日志首行会打印 `版本 v1.0.1`。
+
+### v1.0.7（2026-11-30）
+
+**新增日志文件持久化：容器日志之外双写一份到数据目录，按天切割。**
+
+- **日志文件持久化**：所有日志在写 `docker logs` 的同时，追加写入
+  `<DATA_DIR>/logs/checkin-YYYY-MM-DD.log`（compose 场景即宿主 `./data/logs/`），
+  **容器重建、镜像升级都不丢**——排查 DuMate 登录/掉线不再只靠会过期的容器日志。
+  按 `TZ`（默认 Asia/Shanghai）的日期切割，重启追加不清空，跨天自动关旧开新；
+  默认保留 14 天（含今天），跨天自动清理更早的文件。三个开关：`LOG_DIR`
+  （默认 `<DATA_DIR>/logs`）、`LOG_KEEP_DAYS`（默认 14，`0` = 不清理）、
+  `LOG_FILE`（`off`/`0`/`false`/`no` 关闭文件日志）。写文件失败**只降级为「仅容器日志」
+  并在启动日志提示**，不影响签到功能。新增 `logging_test.go` 9 项。
 
 ### v1.0.6（2026-11-17）
 

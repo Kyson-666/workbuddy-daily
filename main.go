@@ -20,6 +20,22 @@ func main() {
 		log.Fatalf("启动失败: %v", err)
 	}
 
+	// 日志文件落盘：stdout 之外双写一份到数据目录，按天切割。
+	// 失败只降级为「仅容器日志」并提示，绝不阻断启动（日志本身不该成为故障源）。
+	var closeLogFile func()
+	logFilePath := ""
+	if !cfg.LogFileOff {
+		path, closeFn, lerr := setupFileLogging(cfg.LogDir, cfg.Loc, cfg.LogKeepDays)
+		if lerr != nil {
+			logf("日志文件不可用（%s），本次仅输出到容器日志: %v", cfg.LogDir, lerr)
+		} else {
+			closeLogFile, logFilePath = closeFn, path
+			if closeLogFile != nil {
+				defer closeLogFile()
+			}
+		}
+	}
+
 	app, err := NewApp(cfg)
 	if err != nil {
 		log.Fatalf("初始化数据目录失败: %v", err)
@@ -89,6 +105,9 @@ func main() {
 	}
 	if cfg.LogRequests {
 		logf("  访问日志   已开启（LOG_REQUESTS=1）")
+	}
+	if !cfg.LogFileOff && logFilePath != "" {
+		logf("  日志文件   %s（按天切割，保留 %d 天；LOG_FILE=off 可关闭）", logFilePath, cfg.LogKeepDays)
 	}
 	if cfg.TraeCallback != "http://127.0.0.1:"+cfg.CallbackPort+"/authorize" {
 		logf("  提示       自定义回调地址后，扫码需要手动粘贴回调链接")

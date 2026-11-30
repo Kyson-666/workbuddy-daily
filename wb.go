@@ -31,14 +31,6 @@ type wbLoginSession struct {
 
 // 以下转发到通用存取：前缀与加密标签由 key 派生，旧的 wb: 记录零迁移就能读。
 
-func (a *App) wbKV() scopedKV { return a.storeOf("wb").sc() }
-
-func (a *App) wbListMeta() ([]accountMeta, error) { return a.storeOf("wb").ListMeta() }
-
-func (a *App) wbSaveIndex(list []accountMeta) error { return a.storeOf("wb").SaveMeta(list) }
-
-func (a *App) wbGet(id string) (*WBAccount, error) { return a.storeOf("wb").Get(id) }
-
 func (a *App) wbPut(acct *WBAccount) error { return a.storeOf("wb").Put(acct) }
 
 func (a *App) wbAppend(acct *WBAccount) error { return a.storeOf("wb").Append(acct) }
@@ -327,7 +319,7 @@ func (p *wbPlatform) Label() string   { return "WorkBuddy" }
 func (p *wbPlatform) Flow() LoginFlow { return FlowLink }
 
 func (p *wbPlatform) Caps() Caps {
-	return Caps{Streak: true, Credits: true}
+	return Caps{}
 }
 
 func (p *wbPlatform) Metrics() []Metric {

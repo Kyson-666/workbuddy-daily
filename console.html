@@ -227,7 +227,6 @@ var timers = {}, wins = {};
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
 }); }
-function fmt(n){ return n==null||n==='' ? '—' : String(n); }
 function setText(id, v){ var el = document.getElementById(id); if(el) el.textContent = String(v==null?'':v); }
 function setHTML(id, v){ var el = document.getElementById(id); if(el) el.innerHTML = v; }
 function el(id){ return document.getElementById(id); }

@@ -535,8 +535,8 @@ func TestDumatePlatformRegistry(t *testing.T) {
 	if p.Flow() != FlowExt {
 		t.Fatalf("期望 FlowExt，得到 %s", p.Flow())
 	}
-	if !p.Caps().Credits {
-		t.Fatalf("应声明 Credits 能力")
+	if got := p.Metrics(); len(got) == 0 || got[0].K != "totalCredit" {
+		t.Fatalf("指标列不对（应展示累计积分）: %+v", got)
 	}
 	h, err := p.StartLogin(context.Background(), app)
 	mustNoErr(t, err)

@@ -24,6 +24,10 @@ services:
       DUMATE_KEEPALIVE_SLOTS: ${DUMATE_KEEPALIVE_SLOTS:-00:05,04:05,08:05,12:05,16:05,20:05}
       # 保活时是否顺带换 app token：默认开启；off / 0 / false / no 关掉（回到纯只读）
       DUMATE_KEEPALIVE_REFRESH_TOKEN: ${DUMATE_KEEPALIVE_REFRESH_TOKEN:-1}
+      # 日志文件：默认 /data/logs（宿主 ./data/logs），按天切割保留 14 天，docker logs 照常能用
+      LOG_DIR: ${LOG_DIR:-}
+      LOG_FILE: ${LOG_FILE:-}
+      LOG_KEEP_DAYS: ${LOG_KEEP_DAYS:-}
     volumes:
       - ./data:/data
       # DuMate 扩展包持久化目录：宿主维护文件，容器读取；更新扩展替换文件即可，无需重建镜像

@@ -89,18 +89,12 @@ type traeLoginSession struct {
 	CreatedAt     int64  `json:"createdAt"`
 }
 
-func (a *App) traeKV() scopedKV { return a.storeOf("trae").sc() }
-
 /* ------------------------------------------------------------------ */
 /* 账号存取（密文，令牌永不出现在响应里）                                */
 /* ------------------------------------------------------------------ */
 
 // 以下四个只是转发到通用存取：前缀与加密标签由 key 派生，
 // 磁盘上已有的 trae: 记录零迁移就能读。
-
-func (a *App) traeListMeta() ([]accountMeta, error) { return a.storeOf("trae").ListMeta() }
-
-func (a *App) traeSaveIndex(list []accountMeta) error { return a.storeOf("trae").SaveMeta(list) }
 
 func (a *App) traeGet(id string) (*TraeAccount, error) { return a.storeOf("trae").Get(id) }
 
@@ -1137,7 +1131,7 @@ func (p *traePlatform) Label() string   { return "Trae" }
 func (p *traePlatform) Flow() LoginFlow { return FlowCallback }
 
 func (p *traePlatform) Caps() Caps {
-	return Caps{Cooldown: true, Device: true, Local: true, Credits: true}
+	return Caps{Local: true}
 }
 
 func (p *traePlatform) Metrics() []Metric {

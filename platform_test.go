@@ -54,8 +54,8 @@ func TestPlatformRegistry(t *testing.T) {
 			t.Fatalf("第 %d 个平台不对：%+v", i, got.Platforms[i])
 		}
 	}
-	if !got.Platforms[0].Caps.Local || !got.Platforms[0].Caps.Cooldown {
-		t.Fatalf("Trae 的能力位不对（需本机会回调 + 有限流）: %+v", got.Platforms[0].Caps)
+	if !got.Platforms[0].Caps.Local {
+		t.Fatalf("Trae 需要「本机会回调」能力位: %+v", got.Platforms[0].Caps)
 	}
 	if got.Platforms[2].Caps.Local {
 		t.Fatal("Qoder 不依赖 127.0.0.1 回调，不该带 local")

@@ -162,4 +162,3 @@ func mustJSON(v any) []byte {
 	return b
 }
 
-func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }

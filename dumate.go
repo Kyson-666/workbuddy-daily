@@ -28,7 +28,6 @@ const (
 	epDumateLoginBonus     = "/api/dumate/points/loginBonus"
 	epDumateLoginBonusInfo = "/api/dumate/points/loginBonusInfo"
 	epDumateTokenGet       = "/api/dumate/app/token/get"
-	epDumateQuotaOverview  = "/api/dumate/points/quotaOverview"
 
 	dumateUA       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 	dumateReferer  = "https://console.bce.baidu.com/dumate/"
@@ -698,7 +697,7 @@ func (p *dumatePlatform) Key() string     { return "dumate" }
 func (p *dumatePlatform) Label() string   { return "DuMate" }
 func (p *dumatePlatform) Flow() LoginFlow { return FlowExt }
 
-func (p *dumatePlatform) Caps() Caps { return Caps{Credits: true} }
+func (p *dumatePlatform) Caps() Caps { return Caps{} }
 
 func (p *dumatePlatform) Metrics() []Metric {
 	return []Metric{{K: "totalCredit", Label: "累计积分"}, {K: "credits", Label: "签到积分"}}

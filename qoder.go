@@ -423,8 +423,6 @@ func (a *App) qoderSigninOne(ctx context.Context, acct *Account, force bool) sig
 /* 存取（走通用层，前缀 qoder:）                                        */
 /* ------------------------------------------------------------------ */
 
-func (a *App) qoderGet(id string) (*Account, error) { return a.storeOf("qoder").Get(id) }
-
 func (a *App) qoderPut(acct *Account) error { return a.storeOf("qoder").Put(acct) }
 
 func (a *App) qoderAppend(acct *Account) error { return a.storeOf("qoder").Append(acct) }

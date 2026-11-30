@@ -120,13 +120,10 @@ type Metric struct {
 	Label string `json:"label"`
 }
 
-// Caps 描述平台能力，控制台据此决定显示哪些列、哪些提示。
+// Caps 描述前端渲染需要知道的能力位。
+// 只保留控制台真正消费的字段（caps.local），其余能力靠 Metrics/Describe 表达。
 type Caps struct {
-	Cooldown bool `json:"cooldown"` // 有限流冷却
-	Device   bool `json:"device"`   // 依赖设备密钥
-	Local    bool `json:"local"`    // 扫码回调只认 127.0.0.1，远程访问需粘贴兜底
-	Credits  bool `json:"credits"`  // 能查余额
-	Streak   bool `json:"streak"`   // 能查连签天数
+	Local bool `json:"local"` // 扫码回调只认 127.0.0.1，远程访问需粘贴兜底
 }
 
 // LoginHandle 是发起登录后交给前端的引导信息，字段按 flow 取用。
@@ -134,8 +131,6 @@ type LoginHandle struct {
 	ID         string    `json:"id"`
 	Flow       LoginFlow `json:"flow"`
 	AuthURL    string    `json:"authUrl,omitempty"`
-	VerifyURL  string    `json:"verifyUrl,omitempty"`
-	UserCode   string    `json:"userCode,omitempty"`
 	IntervalMS int       `json:"intervalMs,omitempty"`
 	ExpiresAt  int64     `json:"expiresAt,omitempty"`
 	Callback   string    `json:"callback,omitempty"`
