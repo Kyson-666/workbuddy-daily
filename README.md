@@ -120,12 +120,16 @@ docker run -d --name checkin --restart unless-stopped \
 在扩展打开的页面里完成百度登录 → 登录态自动回传，账号出现在左侧列表。
 
 - **用户只登录**：cookie 抓取、CAS 会话握手、回传全部由扩展与服务自动完成，不需要手动导出 cookie。
+  若百度弹出**二次校验**（短信/滑块），在页面里完成即可，扩展检测到登录完成后自动继续；
+  万一失败，登录页会被保留，可在原页面完成后重点一次「登录百度账号」重试。
 - **换机器**：任何机器打开本控制台，同一「下载扩展」入口即可重新获取扩展安装。
 - **扩展包托管**：服务自身托管在 `/dumate/extension/`，docker compose 已挂载
   `./dumate-extension:/data/extension`——更新扩展替换宿主目录文件即可，无需重建镜像。
 - **签到**：每日 +500 积分；已签时状态显示「已签」，重复登录同一百度账号只更新不重复建号。
 - **保活**：DuMate 的登录 cookie 不轮换，Keepalive 只刷新 app token，**不会**导致官方客户端掉线。
-- **会话保活（默认开启）**：每 4 小时用 cookie **只读**查一次签到状态，把登录态在 24 小时内的最大空隙压到 4 小时；只针对 DuMate，不会给其它平台发请求。详见「四、签到与定时任务」。
+- **会话保活（默认开启）**：每 4 小时用 cookie 换一次 app token + 只读查一次签到状态，
+  把登录态在 24 小时内的最大空隙压到 4 小时；只针对 DuMate，不会给其它平台发请求。
+  详见「四、签到与定时任务」。
 
 > 兜底：装不上扩展时，可在 DuMate 卡片的「直接粘贴 cookie JSON」里粘以下**任一**形式绑定账号：
 > ① `[{name,value},…]`；② `{"cookies":[…]}`；③ DevTools 里复制的**整行 `Cookie:`**；
@@ -181,20 +185,32 @@ KEEPALIVE_TIME=12:30  # 每天跑保活的时间
 
 ### DuMate 会话保活（默认开启）
 
-DuMate 的登录态是「cookie 长期有效、app token 8 小时过期」，cookie 本身不轮换，
-但 24 小时内完全不访问时，上游会话可能被判为不活跃。所以容器默认**每 4 小时**
-（每天 6 次）用 cookie **只读**打一次签到状态接口，把 24 小时内的最大间隔压到 4 小时：
+DuMate 的登录态是「cookie 长期有效、app token 8 小时过期」。实测发现：**光靠只读请求不够**——
+对照 buddy-proxy 的 DuMate 渠道（那边账号长期在线），差异在于它把 app token 当作**缓存**，
+每次请求前都检查、临期就用 cookie 重换（另有 5 分钟巡检兜底）。也就是说，
+**「持续用 cookie 换 token」本身就是保活**：既让 console 会话保持活跃，也让 token 永不过期。
+
+所以容器默认**每 4 小时**（每天 6 次）做一次 DuMate 会话保活 = 两步：
 
 ```env
 DUMATE_KEEPALIVE_SLOTS=00:05,04:05,08:05,12:05,16:05,20:05   # 逗号分隔；off = 关闭
+DUMATE_KEEPALIVE_REFRESH_TOKEN=1                              # off/0/false/no = 关掉换 token
 ```
 
-- **只读、幂等、无副作用**：只发 `GET /api/dumate/points/loginBonusInfo`，**不发**签到请求
-  （`POST /loginBonus`），也不写积分 / cookie / 签到日期。
+1. **换 app token**：`GET /api/dumate/app/token/get`（cookie 鉴权，GET、上游无写操作）——
+   与 buddy-proxy 巡检同构，同时刷新本地 token 缓存与过期时间；
+2. **只读探活**：`GET /api/dumate/points/loginBonusInfo`——活性判据，**不发**签到请求
+   （`POST /loginBonus`），不写积分 / cookie / 签到日期。
+
 - **只针对 DuMate**：不会给 Trae / WorkBuddy / Qoder 发任何请求 —— 那三个平台是换令牌的
   轮换制，多发一次就可能把它们带进限流。
-- **唯一的写操作**：cookie 已失效（上游 401/403）时，把该账号标成「登录失效」并提示重新登录。
+- **唯一的写操作**：cookie 已失效（上游 401/403 或 302 跳登录页）时，把该账号标成「登录失效」
+  并提示重新登录；换 token 若失败但**不是**登录态类错误（上游抽风/限流），只记日志、不标死，
+  活性以第 2 步的只读探活为准。
 - 与上面「保活刷新」是两个互不影响的独立开关：这个默认开，那个默认关。
+- 仍然掉线怎么办：把保活点配密（如 8 点 / 12 点，把最大间隔压到 2~3 小时）并观察日志；
+  签到请求本身的风控特征与 buddy-proxy 不同（那边从不签到），若换 token + 加密后仍掉线，
+  请把日志发来做定位。
 
 ---
 
@@ -211,7 +227,8 @@ DUMATE_KEEPALIVE_SLOTS=00:05,04:05,08:05,12:05,16:05,20:05   # 逗号分隔；of
 | `CRON_SECRET` | 空 | `/cron` 独立口令，空则用 `ADMIN_TOKEN` |
 | `KEEPALIVE_DAYS` | 空（关闭） | 连续这么久没签到成功的账号，每天只刷新令牌不签到 |
 | `KEEPALIVE_TIME` | `12:30` | 每天跑保活的时间，配了 `KEEPALIVE_DAYS` 才生效 |
-| `DUMATE_KEEPALIVE_SLOTS` | `00:05,04:05,08:05,12:05,16:05,20:05` | DuMate 专属只读会话保活时间点（每 4 小时一次）；`off` = 关闭；只影响 DuMate |
+| `DUMATE_KEEPALIVE_SLOTS` | `00:05,04:05,08:05,12:05,16:05,20:05` | DuMate 专属会话保活时间点（每 4 小时一次）；`off` = 关闭；只影响 DuMate |
+| `DUMATE_KEEPALIVE_REFRESH_TOKEN` | `1` | 保活时是否顺带用 cookie 换 app token（对齐 buddy-proxy 不掉线的机制）；`off`/`0`/`false`/`no` 关掉 |
 | `LOG_REQUESTS` | 空 | 填 `1` 打印每个请求的方法/路径/状态码，排查反代用 |
 | `TZ` | `Asia/Shanghai` | 影响「今天」的判定与定时时间 |
 
@@ -219,7 +236,7 @@ DUMATE_KEEPALIVE_SLOTS=00:05,04:05,08:05,12:05,16:05,20:05   # 逗号分隔；of
 
 > `CRON_SCHEDULE=off` 可以显式关掉定时签到；留空则等同于没配，回落到默认的 `08:10,00:20`。
 > 保活刷新是独立开关，配了 `KEEPALIVE_DAYS` 就会把自己的时间点加进定时任务里。
-> DuMate 会话保活默认开启（只读查签到状态），`DUMATE_KEEPALIVE_SLOTS=off` 可关。
+> DuMate 会话保活默认开启（换 app token + 只读查签到状态），`DUMATE_KEEPALIVE_SLOTS=off` 可关。
 
 ---
 
@@ -405,6 +422,32 @@ git fetch upstream && git diff upstream/main -- upstream/worker.js
 ## 版本历史
 
 版本号与 git tag 同名，同一条命令可核对：`docker run --rm ghcr.io/kyson-666/workbuddy-daily:v1.0.1` 的启动日志首行会打印 `版本 v1.0.1`。
+
+### v1.0.6（2026-11-17）
+
+**修复 DuMate 二次校验被提前关闭、登录失败无回调、账号仍会掉线三个问题。**
+
+- **二次校验不再被提前关闭（扩展）**：登录判据从「只看 cookie 签名」升级为
+  **URL + 身份签名双判据**（`isLoginLandingUrl` + `loginCompletionFrom`，判据本体在 `identity.js`，
+  与契约测试共享）。账号密码通过后 BDUSS/PTOKEN 就会写入并稳定，旧判据会在二次校验
+  （短信/滑块）完成前判定「登录完成」→ 强行打开 console 页把用户带离校验页 → 回传失败 →
+  连登录页一起关掉。现在只有标签页**离开登录域**（redirect 落到 console.bce.baidu.com）
+  且签名稳定才算完成；稳定窗口同步从 2s 提到 6s。
+- **失败不再毁尸**：回传/握手失败时只回收 console 辅助页、**保留登录页**，提示用户在原页面
+  完成登录后重试（旧代码会把登录标签页一起关掉）。
+- **登录失败有回调了**：扩展回传时先取控制台的登录会话 id（`GET /dumate/api/login/current`），
+  随 `/login/claim` 一并提交。控制台的「添加账号」轮询从此能立刻看到「登录失败：<原因>」，
+  不再干等 30 分钟后只显示「会话已过期」。旧版扩展不带 id 时由服务端用「最近一次会话」兜底。
+- **保活升级为「换 token + 只读探活」**：DuMate 账号仍会掉线的根因是对照 buddy-proxy 发现的——
+  那边把 app token 当**缓存**，请求前检查、临期就用 cookie 重换（另有 5 分钟巡检），
+  「持续用 cookie 换 token」本身就是保活。本次在每个保活点增加一次
+  `GET /api/dumate/app/token/get`（GET、上游无写操作）。开关 `DUMATE_KEEPALIVE_REFRESH_TOKEN`，
+  默认开；填 `off` 回到纯只读。token 接口抽风（非 401/403）不会把账号冤枉成「登录失效」，
+  活性仍以只读探活为准。
+- 扩展 `manifest.json` 版本 1.0.5（判据与流程变更），**升级时请删掉宿主
+  `/data/extension/dumate-extension.zip` 再重启容器**，否则拿到的是旧扩展包。
+- 契约测试扩到 81 项，新增 **VM 沙箱冒烟**（模拟 classic service worker 顶层求值），
+  堵上「只测 Node 分支、漏测 worker 分支」的盲区。
 
 ### v1.0.5（2026-11-17）
 

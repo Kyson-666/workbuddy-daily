@@ -2,12 +2,22 @@
  * DuMate 登录身份判据 —— **扩展与契约测试共享的唯一实现**。
  *
  * 这里放的是「怎么判断本次登录真的换了一个账号」的全部判据：
- *   - IDENTITY_NAMES    身份类 cookie 清单（换账号时必然变化的那些）
- *   - identitySignature 把身份类 cookie 拼成可比较的签名
- *   - createLoginDetector 采样状态机：签名相对基线变化、且连续稳定若干毫秒才算完成
+ *   - IDENTITY_NAMES        身份类 cookie 清单（换账号时必然变化的那些）
+ *   - identitySignature     把身份类 cookie 拼成可比较的签名
+ *   - createLoginDetector   采样状态机：签名相对基线变化、且连续稳定若干毫秒才算完成
+ *   - LOGIN_HOSTS / isLoginLandingUrl / loginCompletionFrom
+ *                          URL 判据：登录流程走完 = 标签页离开登录域
  *
- * 背景（2026-11-13 线上问题）：原判据只看「有没有登录痕迹」，已登录账号 A 时再添加 B，
+ * 背景一（2026-11-13 线上问题）：原判据只看「有没有登录痕迹」，已登录账号 A 时再添加 B，
  * 第一轮轮询就命中 A 的残留 cookie，直接进握手并关掉标签页，回传的仍是 A。
+ *
+ * 背景二（2026-11-17 线上问题）：百度要求**二次校验**（短信/滑块）时，账号密码校验通过后
+ * 部分身份 cookie（BDUSS/PTOKEN 等）就已经写入并趋于稳定，仅凭 cookie 判据会在二次校验
+ * 完成前判定「登录完成」→ 强行打开 console 页把用户带离校验页 → 回传必然失败 →
+ * 旧代码此时还会关掉登录标签页，用户的二次校验页面被毁，也拿不到任何账号回调。
+ * 因此判据升级为 **URL + cookie 双判据**：登录流程走完的唯一硬信号是
+ * 「标签页已离开登录域」（LOGIN_URL 的 redirect 指向 console.bce.baidu.com），
+ * 二次校验全程停留在 login.bce.baidu.com，URL 不动就不算完成。
  *
  * 为什么要单独成文件：判据原先内联在 background.js 里，而 background.js 依赖 chrome.*
  * API，Node 里 require 不了，测试只能「复刻」一份 —— 实现改了、复刻没改，测试照样全绿。
@@ -91,5 +101,71 @@
     };
   }
 
-  return { IDENTITY_NAMES, identitySignature, createLoginDetector };
+  /**
+   * 登录域集合：账号密码输入、二次校验（短信/滑块）、异常验证全都发生在这些域名里。
+   * 只要 URL 还在这些域，就一律视为「登录流程没走完」——无论 cookie 怎么变。
+   */
+  const LOGIN_HOSTS = new Set([
+    'login.bce.baidu.com',
+    'login.baidu.com',
+    'passport.baidu.com',
+    'wappass.baidu.com',
+    'hm.baidu.com',
+  ]);
+
+  /** 落地域：LOGIN_URL 的 redirect 指向这里，CAS 握手也发生在这里 */
+  const LANDING_HOSTS = new Set([
+    'console.bce.baidu.com',
+    'bce.baidu.com',
+  ]);
+
+  /** 从 URL 取小写 hostname；解析失败返回空串（调用方按「不判完成」处理） */
+  function hostOfUrl(url) {
+    try {
+      return new URL(String(url || '')).hostname.toLowerCase();
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /**
+   * URL 判据：这个标签页 URL 是否表示「登录流程已经走完」。
+   *
+   * 语义（保守优先，拿不准就不判完成）：
+   *   - 读不到 URL / 不是 http(s)        → false
+   *   - host 属于登录域（含二次校验页）   → false
+   *   - host 属于落地域（console 等）     → true
+   *   - 其它任何域（用户被带到第三方等）  → false
+   */
+  function isLoginLandingUrl(url) {
+    let u;
+    try {
+      u = new URL(String(url || ''));
+    } catch (e) {
+      return false;
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    if (LOGIN_HOSTS.has(host)) return false;
+    return LANDING_HOSTS.has(host);
+  }
+
+  /**
+   * 登录完成的双判据合取：URL 已离开登录域 **且** 身份签名已按基线判完成。
+   * 单独任一条都不足以判定完成（前者防二次校验误判，后者防旧账号残留）。
+   */
+  function loginCompletionFrom(url, sigDone) {
+    return isLoginLandingUrl(url) && !!sigDone;
+  }
+
+  return {
+    IDENTITY_NAMES,
+    identitySignature,
+    createLoginDetector,
+    LOGIN_HOSTS,
+    LANDING_HOSTS,
+    hostOfUrl,
+    isLoginLandingUrl,
+    loginCompletionFrom,
+  };
 });

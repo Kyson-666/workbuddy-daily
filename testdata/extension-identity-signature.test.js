@@ -17,10 +17,17 @@ const path = require('path');
 const fs = require('fs');
 
 const EXT_DIR = path.join(__dirname, '..', 'extension');
-const { IDENTITY_NAMES, identitySignature, createLoginDetector } = require(path.join(EXT_DIR, 'identity.js'));
+const {
+  IDENTITY_NAMES, identitySignature, createLoginDetector,
+  LOGIN_HOSTS, LANDING_HOSTS, hostOfUrl, isLoginLandingUrl, loginCompletionFrom,
+} = require(path.join(EXT_DIR, 'identity.js'));
 
+// 判据状态机的稳定窗口（单测用值，与 background.js 的 STABLE_MS 相互独立：
+// 状态机语义由参数决定，background 的取值由场景 15 的结构守护校验）
 const STABLE_MS = 2000;
 const POLL_MS = 1500;
+// background.js 的稳定窗口下限：二次校验期间签名会多次变化，太短会提前误判
+const BG_STABLE_MS_MIN = 5000;
 
 let pass = 0, fail = 0;
 function check(name, cond) {
@@ -170,9 +177,180 @@ console.log('\n=== 场景11: 结构性守护 —— 判据必须来自共享模�
     !/function\s+identitySignature\s*\(/.test(bg));
   check('background.js 未内联 IDENTITY_NAMES 清单',
     !/(const|let|var)\s+IDENTITY_NAMES\s*=/.test(bg));
+  check('background.js 使用联合判据 loginCompletionFrom',
+    /loginCompletionFrom\s*\(/.test(bg));
+  check('background.js 使用 URL 判据 isLoginLandingUrl',
+    /isLoginLandingUrl\s*\(/.test(bg));
+  const m = bg.match(/const\s+STABLE_MS\s*=\s*(\d+)\s*;/);
+  check('background.js 定义了 STABLE_MS', !!m);
+  check('STABLE_MS ≥ ' + BG_STABLE_MS_MIN + '（二次校验期间不提前误判）',
+    !!m && Number(m[1]) >= BG_STABLE_MS_MIN);
+  check('background.js 失败路径保留登录页（abandonLogin 只关 console 页）',
+    /function\s+abandonLogin\s*\(/.test(bg) && !/closeTab\(old\.tabId\)/.test(bg));
+  check('background.js 回传前先取登录会话 id',
+    /currentLoginSession\s*\(/.test(bg) && /login\/current/.test(bg));
   const id = fs.readFileSync(path.join(EXT_DIR, 'identity.js'), 'utf8');
   check('identity.js 用 IIFE 包裹（importScripts 注入全局时不泄漏顶层声明）',
     /\(function\s*\(root/.test(id));
+}
+
+/* ---------------- v1.0.5：URL 判据（二次校验不提前关闭） ----------------
+ * 2026-11-17 线上问题：百度要二次校验时，账号密码通过后 BDUSS/PTOKEN 就已写入并
+ * 趋于稳定，仅凭 cookie 判据会在校验完成前判定「登录完成」→ 打开 console 页把用户
+ * 带离校验页 → 回传失败 → 登录页还被关掉。登录流程走完的唯一硬信号是 URL 离开登录域。
+ */
+
+console.log('\n=== 场景12: URL 判据 —— 登录域内一律不判完成 ===');
+{
+  check('LOGIN_HOSTS 覆盖 login.bce.baidu.com', LOGIN_HOSTS.has('login.bce.baidu.com'));
+  check('LANDING_HOSTS 覆盖 console.bce.baidu.com', LANDING_HOSTS.has('console.bce.baidu.com'));
+  const stillLoggingIn = [
+    'https://login.bce.baidu.com/?from=dumate_ext&redirect=…',   // 账号密码输入
+    'https://login.bce.baidu.com/verify?type=sms',               // 二次校验：短信
+    'https://passport.baidu.com/v2/?login',                      // 老入口
+    'https://wappass.baidu.com/slider',                          // 二次校验：滑块
+    'https://hm.baidu.com/',                                     // 异常验证
+  ];
+  for (const u of stillLoggingIn) {
+    check('仍在登录流程不判完成: ' + u, isLoginLandingUrl(u) === false);
+  }
+  const landed = [
+    'https://console.bce.baidu.com/dumate/',
+    'https://console.bce.baidu.com/',                            // redirect 落地根路径
+    'https://bce.baidu.com/',                                    // 落地域裸域
+  ];
+  for (const u of landed) {
+    check('已落地判完成: ' + u, isLoginLandingUrl(u) === true);
+  }
+  check('空 URL 不判完成', isLoginLandingUrl('') === false);
+  check('坏 URL 不判完成', isLoginLandingUrl('not-a-url') === false);
+  check('非 http(s) 不判完成', isLoginLandingUrl('ftp://console.bce.baidu.com/') === false);
+  check('第三方域不判完成', isLoginLandingUrl('https://www.baidu.com/') === false);
+  check('登录域大小写/前导点归一', isLoginLandingUrl('https://LOGIN.BCE.BAIDU.COM/') === false
+    && hostOfUrl('https://a.b.com/') === 'a.b.com');
+}
+
+console.log('\n=== 场景13: 联合判据 —— 两条同时满足才算完成 ===');
+{
+  check('URL 未落地时签名再稳也不算完成', loginCompletionFrom('https://login.bce.baidu.com/verify', true) === false);
+  check('URL 落地但签名未稳也不算完成', loginCompletionFrom('https://console.bce.baidu.com/dumate/', false) === false);
+  check('URL 落地且签名稳定才完成', loginCompletionFrom('https://console.bce.baidu.com/dumate/', true) === true);
+  check('拿不到 URL 时保守不完成', loginCompletionFrom('', true) === false);
+}
+
+console.log('\n=== 场景14: 二次校验全时序模拟（2026-11-17 线上问题回归） ===');
+{
+  // 用户在浏览器已登录 A 的情况下新登录 B，且 B 撞上二次校验
+  const baseline = identitySignature(accountA);
+  const detector = createLoginDetector(baseline, STABLE_MS);
+  let t = 0;
+  const feed = sig => { const done = detector.feed(identitySignature(sig), t); t += POLL_MS; return done; };
+  // ① 账号密码通过：部分身份 cookie 先变（BDUSS 已下发），但页面仍在登录域等二次校验
+  const halfLoggedIn = [
+    { name: 'BDUSS', value: 'BBB' },               // 半登录态：先换了 BDUSS
+    { name: 'bce-session', value: 'sessA' },        // console 会话还没换
+    { name: 'bce-sessionid', value: 'sidA' },
+    { name: 'bce-login-accountid', value: 'acctA' },
+  ];
+  // ② 用户读短信、回填验证码的几十秒里，半登录态持续稳定（旧代码正是在这里误判）
+  for (let i = 0; i < 10; i++) {
+    const sigDone = feed(halfLoggedIn);
+    const landed = loginCompletionFrom('https://login.bce.baidu.com/verify?type=sms', sigDone);
+    check('第 ' + (i + 1) + ' 轮半登录态稳定也不判完成', landed === false);
+  }
+  // ③ 二次校验通过：URL 跳到 console 落地域，签名随后也完成稳定
+  const fullLogin = [
+    { name: 'BDUSS', value: 'BBB' },
+    { name: 'bce-session', value: 'sessB' },
+    { name: 'bce-sessionid', value: 'sidB' },
+    { name: 'bce-login-accountid', value: 'acctB' },
+  ];
+  const consoleUrl = 'https://console.bce.baidu.com/dumate/';
+  check('URL 落地但签名刚开始变化：不算完成', loginCompletionFrom(consoleUrl, feed(fullLogin)) === false);
+  check('URL 落地、签名第 2 次采样（1.5s）：不算完成', loginCompletionFrom(consoleUrl, feed(fullLogin)) === false);
+  check('URL 落地、签名稳定满 2s：判定完成', loginCompletionFrom(consoleUrl, feed(fullLogin)) === true);
+}
+
+console.log('\n=== 场景15: 首登（无基线）也不会被二次校验坑 ===');
+{
+  // 浏览器本就没有任何百度 cookie：baseline 为空串
+  const detector = createLoginDetector('', STABLE_MS);
+  let t = 0;
+  const feed = sig => { const done = detector.feed(identitySignature(sig), t); t += POLL_MS; return done; };
+  const half = [{ name: 'BDUSS', value: 'BBB' }, { name: 'HMACCOUNT', value: 'x' }];
+  for (let i = 0; i < 6; i++) {
+    check('首登半登录态不提前完成', loginCompletionFrom('https://login.bce.baidu.com/', feed(half)) === false);
+  }
+  const full = [
+    { name: 'BDUSS', value: 'BBB' },
+    { name: 'bce-session', value: 'sessB' },
+    { name: 'bce-login-accountid', value: 'acctB' },
+  ];
+  const consoleUrl = 'https://console.bce.baidu.com/dumate/';
+  feed(full); feed(full);
+  check('首登落地且稳定后完成', loginCompletionFrom(consoleUrl, feed(full)) === true);
+}
+
+/* ---------------- v1.0.5：classic service worker 分支冒烟 ----------------
+ * 2026-11-17 复盘发现的测试盲区：本文件此前只用 require() 走 Node 分支 + 正则守护
+ * background.js，从未验证 classic worker 里 importScripts 之后 self.DumateIdentity
+ * 真的可用。而 v1.0.4「点登录没反应」正属这一类故障（SW 求值失败 → 注册失败）。
+ * 这里用 vm 造一个最小 classic worker 沙箱，把顶层求值与消息入口跑一遍。
+ */
+console.log('\n=== 场景16: classic service worker 冒烟（vm 沙箱）===');
+{
+  const vm = require('vm');
+  const bgSrc = fs.readFileSync(path.join(EXT_DIR, 'background.js'), 'utf8');
+  const idSrc = fs.readFileSync(path.join(EXT_DIR, 'identity.js'), 'utf8');
+
+  let msgListener = null;
+  const sandbox = {
+    console,
+    self: {},
+    setTimeout, clearTimeout,
+    fetch: () => Promise.reject(new Error('test sandbox: no network')),
+    importScripts(file) {
+      if (file !== 'identity.js') throw new Error('unexpected importScripts: ' + file);
+      vm.runInContext(idSrc, ctx);
+    },
+    chrome: {
+      cookies: { getAll: async () => [] },
+      tabs: {
+        create: async () => ({ id: 1 }),
+        get: async () => ({ id: 1, url: '' }),
+        remove: async () => {},
+      },
+      permissions: {
+        contains: async () => true,
+        request: () => {},
+        onAdded: { addListener() {} },
+      },
+      runtime: {
+        onMessage: { addListener(fn) { msgListener = fn; } },
+        sendMessage: async () => ({}),
+        lastError: null,
+      },
+      storage: {
+        local: { get: async () => ({}), set: async () => {} },
+        session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+      },
+    },
+  };
+  const ctx = vm.createContext(sandbox);
+  let evalOk = true, evalErr = '';
+  try {
+    vm.runInContext(bgSrc, ctx); // 顶层求值：真实浏览器里这步失败 = 注册失败 = 「点了没反应」
+  } catch (e) {
+    evalOk = false;
+    evalErr = String((e && e.message) || e);
+  }
+  check('background.js 在 classic worker 沙箱里顶层求值不抛错' + (evalOk ? '' : '（' + evalErr + '）'), evalOk);
+  check('importScripts 后 self.DumateIdentity 可用', !!sandbox.self.DumateIdentity
+    && typeof sandbox.self.DumateIdentity.isLoginLandingUrl === 'function');
+  check('消息入口已注册', typeof msgListener === 'function');
+  let reply = null;
+  if (msgListener) msgListener({ type: 'login-state' }, {}, r => { reply = r; });
+  check('login-state 同步回 idle', !!reply && reply.status === 'idle');
 }
 
 console.log(`\n合计: ${pass} pass / ${fail} fail`);

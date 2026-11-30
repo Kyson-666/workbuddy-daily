@@ -576,6 +576,8 @@ func (a *App) routePlatformAPI(w http.ResponseWriter, r *http.Request, p Platfor
 		a.handleLoginStart(w, r, p)
 	case sub == "/login/poll" && method == http.MethodGet:
 		a.handleLoginPoll(w, r, p)
+	case sub == "/login/current" && method == http.MethodGet:
+		a.handleLoginCurrent(w, r, p)
 	case sub == "/login/claim" && method == http.MethodPost:
 		a.handleLoginClaim(w, r, p)
 	case sub == "/remove" && method == http.MethodPost:
@@ -634,6 +636,14 @@ func (a *App) handleLoginPoll(w http.ResponseWriter, r *http.Request, p Platform
 	writeJSON(w, http.StatusOK, res)
 }
 
+// handleLoginCurrent 返回该平台最近一次未过期的登录会话 id。
+// 扩展（DuMate 登录助手）回传 cookie 前先取它，随 claim 一并提交，
+// 控制台的 /login/poll 轮询就能立刻拿到成功/失败回调。
+// 没有进行中的登录会话时返回空 id（扩展按「匿名回传」处理，账号照常入库）。
+func (a *App) handleLoginCurrent(w http.ResponseWriter, r *http.Request, p Platform) {
+	writeJSON(w, http.StatusOK, map[string]any{"id": a.currentLoginID(p.Key())})
+}
+
 // handleLoginClaim 登录凭据回传落点：Trae 远程粘贴回调地址、DuMate 扩展回传 cookie。
 func (a *App) handleLoginClaim(w http.ResponseWriter, r *http.Request, p Platform) {
 	if p.Flow() != FlowCallback && p.Flow() != FlowExt {
@@ -653,12 +663,29 @@ func (a *App) handleLoginClaim(w http.ResponseWriter, r *http.Request, p Platfor
 		writeErr(w, http.StatusBadRequest, "请粘贴回调地址或通过扩展登录")
 		return
 	}
-	out, err := p.CompleteLogin(r.Context(), a, "", LoginInput{URL: text, Text: text})
+	// 登录会话 id：优先取扩展显式带来的，其次「最近一次进行中的会话」
+	//（旧版扩展不带 id，服务端兜底，行为对旧扩展也生效）。
+	id := strings.TrimSpace(asString(body["id"]))
+	if id == "" {
+		id = a.currentLoginID(p.Key())
+	}
+	out, err := p.CompleteLogin(r.Context(), a, id, LoginInput{URL: text, Text: text})
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": out.ID, "label": out.Label, "via": out.Via})
+}
+
+// currentLoginID 取某平台最近一次未过期的登录会话 id（空串 = 没有）。
+// 目前只有 DuMate 用「最近一次会话」兜底扩展回传；Trae 的 trace 由官方回调自带。
+func (a *App) currentLoginID(key string) string {
+	switch key {
+	case "dumate":
+		return a.currentDumateLoginID()
+	default:
+		return ""
+	}
 }
 
 func (a *App) handleRemove(w http.ResponseWriter, r *http.Request, p Platform) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -231,5 +232,106 @@ func TestDumatePersistWorksFromPastedCookieHeader(t *testing.T) {
 	}
 	if asString(acct.Ext["accountId"]) != "acct-1" {
 		t.Fatalf("accountId 未入库：%+v", acct.Ext)
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* 登录会话回调链（2026-11-17：修复「登录失败却没有任何回调」）             */
+/*                                                                    */
+/* 控制台「添加账号」→ /login/start 建会话并轮询 /login/poll；          */
+/* 扩展回传 cookie → /login/claim。修复前 claim 不带 id，会话永远      */
+/* pending，控制台干等 30 分钟只等到「已过期」，失败原因更是看不到。      */
+/* ------------------------------------------------------------------ */
+
+func TestDuMateLoginSessionCallbackChain(t *testing.T) {
+	app := newTestApp(t)
+	p := &dumatePlatform{}
+	ctx := context.Background()
+
+	// 控制台创建登录会话
+	h, err := p.StartLogin(ctx, app)
+	mustNoErr(t, err)
+
+	if got := app.currentDumateLoginID(); got != h.ID {
+		t.Fatalf("current 应指向刚创建的会话：want %s got %s", h.ID, got)
+	}
+
+	u := &dumateUpstream{tokenOK: false} // 坏 cookie：换 token 401 → 绑定必失败
+	defer withDumateUpstream(t, u)()
+
+	// ① 回传坏 cookie：CompleteLogin 报错，且失败原因写回会话
+	_, err = p.CompleteLogin(ctx, app, h.ID, LoginInput{Text: `[{"name":"HMACCOUNT","value":"x"}]`})
+	if err == nil {
+		t.Fatal("缺 bce-session 的 cookie 应绑定失败")
+	}
+	var sess dumateLoginSession
+	if !app.storeOf("dumate").GetSession(h.ID, &sess) {
+		t.Fatal("会话应仍在（错误状态）")
+	}
+	if sess.Status != "error" || sess.Error == "" {
+		t.Fatalf("失败应写回会话：%+v", sess)
+	}
+
+	// 控制台轮询立刻看到 error + 原因，而不是干等 30 分钟
+	poll, err := p.PollLogin(ctx, app, h.ID)
+	mustNoErr(t, err)
+	if poll.Status != "error" || poll.Error == "" {
+		t.Fatalf("PollLogin 应返回 error：%+v", poll)
+	}
+
+	// ② 同一会话重试：好 cookie → ok，账号落库
+	u.tokenOK = true
+	good, mErr := json.Marshal(cookiesToAny(dumateTestCookies()))
+	mustNoErr(t, mErr)
+	out, err := p.CompleteLogin(ctx, app, h.ID, LoginInput{Text: string(good)})
+	mustNoErr(t, err)
+	if out.Label != "测试号" {
+		t.Fatalf("账号备注应从 display-name cookie 解出：%q", out.Label)
+	}
+	if !app.storeOf("dumate").GetSession(h.ID, &sess) {
+		t.Fatal("会话应仍在（成功状态）")
+	}
+	if sess.Status != "ok" || sess.Label != "测试号" || sess.AccountID != out.ID {
+		t.Fatalf("成功应写回会话：%+v", sess)
+	}
+	poll, err = p.PollLogin(ctx, app, h.ID)
+	mustNoErr(t, err)
+	if poll.Status != "ok" || poll.Label != "测试号" {
+		t.Fatalf("PollLogin 应返回 ok：%+v", poll)
+	}
+}
+
+// 没有进行中的登录会话时 current 返回空（匿名回传照常入库，不写任何会话）
+func TestDumateLoginCurrentEmptyWithoutSession(t *testing.T) {
+	app := newTestApp(t)
+	if got := app.currentDumateLoginID(); got != "" {
+		t.Fatalf("无会话应为空，实际 %q", got)
+	}
+
+	// 会话过期（删除）后也应为空
+	p := &dumatePlatform{}
+	h, err := p.StartLogin(context.Background(), app)
+	mustNoErr(t, err)
+	if got := app.currentDumateLoginID(); got != h.ID {
+		t.Fatalf("current 应指向新会话，实际 %q", got)
+	}
+	app.storeOf("dumate").DeleteSession(h.ID)
+	if got := app.currentDumateLoginID(); got != "" {
+		t.Fatalf("会话删除后应为空，实际 %q", got)
+	}
+}
+
+// CompleteLogin 不带 id（旧版扩展）也不能写坏任何东西，账号照常入库
+func TestDumateCompleteLoginWithoutSessionID(t *testing.T) {
+	app := newTestApp(t)
+	u := &dumateUpstream{tokenOK: true}
+	defer withDumateUpstream(t, u)()
+
+	good, mErr := json.Marshal(cookiesToAny(dumateTestCookies()))
+	mustNoErr(t, mErr)
+	out, err := (&dumatePlatform{}).CompleteLogin(context.Background(), app, "", LoginInput{Text: string(good)})
+	mustNoErr(t, err)
+	if out.ID == "" {
+		t.Fatal("匿名回传也应入库")
 	}
 }

@@ -46,13 +46,16 @@ type dumateUpstream struct {
 	claimBody    map[string]any // POST 的返回体
 	tokenCalls   int
 	tokenOK      bool
+	tokenStatus  int // 非 0 时按该状态码回 token 接口（模拟上游抽风，非 401）
 	tokenExpired string
+	infoCalls    int // GET loginBonusInfo 次数
 }
 
 func (u *dumateUpstream) handler(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case epDumateLoginBonusInfo:
+			u.infoCalls++
 			if r.Header.Get("Cookie") == "" {
 				t.Errorf("loginBonusInfo 缺 Cookie 头")
 			}
@@ -96,6 +99,12 @@ func (u *dumateUpstream) handler(t *testing.T) http.HandlerFunc {
 			writeTestJSON(w, map[string]any{"code": 0, "success": true, "result": true})
 		case epDumateTokenGet:
 			u.tokenCalls++
+			if u.tokenStatus != 0 && u.tokenStatus != 200 {
+				// 上游抽风（非 401/403）：不是登录态失效
+				w.WriteHeader(u.tokenStatus)
+				writeTestJSON(w, map[string]any{"code": u.tokenStatus, "message": "upstream hiccup"})
+				return
+			}
 			if !u.tokenOK {
 				w.WriteHeader(http.StatusUnauthorized)
 				writeTestJSON(w, map[string]any{"code": 401, "message": "unauthorized"})

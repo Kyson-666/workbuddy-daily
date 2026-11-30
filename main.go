@@ -81,7 +81,11 @@ func main() {
 		logf("  令牌保活   每天 %s（连续 %d 天未签到才刷）", cfg.KeepaliveSlot, cfg.KeepaliveDays)
 	}
 	if len(cfg.DuMateKeepaliveSlots) > 0 {
-		logf("  DuMate 保活 %v（只读 loginBonusInfo，每 4 小时一次）", cfg.DuMateKeepaliveSlots)
+		kaDesc := "只读 loginBonusInfo"
+		if cfg.DuMateKeepaliveRefreshToken {
+			kaDesc = "换 app token + 只读 loginBonusInfo"
+		}
+		logf("  DuMate 保活 %v（%s，间隔约 %d 小时）", cfg.DuMateKeepaliveSlots, kaDesc, cfg.duMateKeepaliveIntervalHours())
 	}
 	if cfg.LogRequests {
 		logf("  访问日志   已开启（LOG_REQUESTS=1）")

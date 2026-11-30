@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +28,13 @@ type Config struct {
 	KeepaliveSlot string // 保活时间点，非空时一并进 Schedules
 
 	SigninSlots          []string // CRON_SCHEDULE 解析出的「纯签到」时间点
-	DuMateKeepaliveSlots []string // DuMate 独立会话保活时间点（只读 loginBonusInfo），空 = 关闭
+	DuMateKeepaliveSlots []string // DuMate 独立会话保活时间点，空 = 关闭
+
+	// DuMateKeepaliveRefreshToken：保活时是否顺带用 cookie 换一次 app token。
+	// 默认 true —— 与 buddy-proxy 的 DuMate 渠道巡检机制对齐（那边正是靠
+	// 「token 只是缓存、过期前用 cookie 重换」做到账号不掉线）。
+	// 填 off / 0 / false / no 可关掉，回到纯只读 loginBonusInfo。
+	DuMateKeepaliveRefreshToken bool
 
 	LogRequests bool // LOG_REQUESTS=1 时打印每个请求，用于排查反代
 
@@ -103,9 +110,11 @@ func loadConfig() (*Config, error) {
 		}
 	}
 
-	// DuMate 独立会话保活：固定每 4 小时（每天 6 次）用 cookie 只读打一次
-	// GET /api/dumate/points/loginBonusInfo，把 24 小时内最大间隔压到 4 小时。
-	// 只读、幂等、无副作用；只针对 DuMate，不给 Trae / WorkBuddy / Qoder 发任何请求。
+	// DuMate 独立会话保活：固定每 4 小时（每天 6 次）用 cookie 打一次
+	// GET /api/dumate/points/loginBonusInfo（只读），把 24 小时内最大间隔压到 4 小时。
+	// 同时（默认）用 cookie 换一次 app token —— 与 buddy-proxy 的巡检同构，
+	// 那是目前唯一被实测「账号不掉线」的机制；换 token 本身也是 GET、无上游写副作用。
+	// 只针对 DuMate，不给 Trae / WorkBuddy / Qoder 发任何请求。
 	// 默认给推荐值直接生效；显式填 off 可关闭。
 	dkRaw := envOr("DUMATE_KEEPALIVE_SLOTS", "00:05,04:05,08:05,12:05,16:05,20:05")
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("DUMATE_KEEPALIVE_SLOTS")), "off") {
@@ -121,6 +130,8 @@ func loadConfig() (*Config, error) {
 		}
 		cfg.DuMateKeepaliveSlots = append(cfg.DuMateKeepaliveSlots, p)
 	}
+
+	cfg.DuMateKeepaliveRefreshToken = !isFalsyEnv(os.Getenv("DUMATE_KEEPALIVE_REFRESH_TOKEN"))
 
 	// 定时器只认 Schedules：三类时间点并集去重；分派优先级见 runScheduled。
 	cfg.Schedules = dedupeSlots(append(cfg.Schedules, cfg.DuMateKeepaliveSlots...))
@@ -157,6 +168,50 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// isFalsyEnv 判定「显式关闭」类取值：空串返回 false（未配置 = 保持默认开启）。
+func isFalsyEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "off", "0", "false", "no":
+		return true
+	}
+	return false
+}
+
+// duMateKeepaliveIntervalHours DuMate 保活时间点的间隔小时数（含跨天回环）。
+// 只用于日志展示：把「24 小时内最大空闲间隔」讲清楚，便于判断账号掉线风险。
+func (c *Config) duMateKeepaliveIntervalHours() int {
+	slots := c.DuMateKeepaliveSlots
+	if len(slots) == 0 {
+		return 0
+	}
+	if len(slots) == 1 {
+		return 24
+	}
+	mins := make([]int, 0, len(slots))
+	for _, s := range slots {
+		t, err := time.Parse("15:04", s)
+		if err != nil {
+			continue
+		}
+		mins = append(mins, t.Hour()*60+t.Minute())
+	}
+	if len(mins) < 2 {
+		return 24
+	}
+	sort.Ints(mins)
+	maxGap := 24*60 - (mins[len(mins)-1] - mins[0])
+	for i := 1; i < len(mins); i++ {
+		if g := mins[i] - mins[i-1]; g > maxGap {
+			maxGap = g
+		}
+	}
+	h := (maxGap + 30) / 60 // 四舍五入到小时
+	if h < 1 {
+		h = 1
+	}
+	return h
 }
 
 func addrOf(port string) string {

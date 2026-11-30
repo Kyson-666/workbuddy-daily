@@ -724,9 +724,13 @@ func (p *dumatePlatform) Describe(acct *Account, v viewCtx) (string, string, str
 func (p *dumatePlatform) StartLogin(ctx context.Context, a *App) (LoginHandle, error) {
 	id := randToken(12)
 	sess := &dumateLoginSession{Status: "pending", CreatedAt: time.Now().UnixMilli()}
-	if err := a.storeOf("dumate").PutSession(id, sess, dumateLoginTTL); err != nil {
+	st := a.storeOf("dumate")
+	if err := st.PutSession(id, sess, dumateLoginTTL); err != nil {
 		return LoginHandle{}, err
 	}
+	// 记下最近一次登录会话：扩展回传时若没带 id（旧版扩展），服务端用「最近一次」兜底，
+	// 控制台的 /login/poll 轮询才能拿到回调；另开放 GET /login/current 供扩展显式取。
+	st.SetLatest(id, dumateLoginTTL)
 	return LoginHandle{
 		ID:        id,
 		ExpiresAt: sess.CreatedAt + int64(dumateLoginTTL/time.Millisecond),
@@ -742,13 +746,19 @@ func (p *dumatePlatform) PollLogin(ctx context.Context, a *App, id string) (Logi
 }
 
 // CompleteLogin 扩展回传落点：LoginInput.Text 是 cookie JSON（数组或 {cookies:[...]}）。
+//
+// id 是控制台「添加账号」创建的登录会话（扩展回传时通过 body.id 带入；旧版扩展不带时
+// 由 handleLoginClaim 用「最近一次会话」兜底）。带上 id 时，成功/失败都会写回该会话，
+// 控制台的 /login/poll 轮询立刻有回调——不再出现「登录失败了但页面干等 30 分钟」。
 func (p *dumatePlatform) CompleteLogin(ctx context.Context, a *App, id string, in LoginInput) (*LoginOutcome, error) {
 	cookies := parseDumateCookies(firstNonEmpty(in.Text, in.URL))
 	if len(cookies) == 0 {
+		a.markDumateLoginError(id, errors.New("没有解析到 cookie，请通过 DuMate 登录扩展登录，或粘贴 cookie JSON"))
 		return nil, errors.New("没有解析到 cookie，请通过 DuMate 登录扩展登录，或粘贴 cookie JSON")
 	}
 	acct, err := a.dumatePersist(ctx, cookies)
 	if err != nil {
+		a.markDumateLoginError(id, err)
 		return nil, err
 	}
 	if id != "" {
@@ -757,10 +767,36 @@ func (p *dumatePlatform) CompleteLogin(ctx context.Context, a *App, id string, i
 			sess.Status = "ok"
 			sess.Label = acct.Label
 			sess.AccountID = acct.ID
+			sess.Error = ""
 			_ = a.storeOf("dumate").PutSession(id, &sess, time.Minute)
 		}
 	}
 	return &LoginOutcome{ID: acct.ID, Label: acct.Label, Via: "extension"}, nil
+}
+
+// markDumateLoginError 把失败原因写回登录会话（控制台轮询立刻可见）。
+// 没有 id 或会话已过期时静默跳过——不影响回传本身的错误返回。
+func (a *App) markDumateLoginError(id string, err error) {
+	if id == "" || err == nil {
+		return
+	}
+	var sess dumateLoginSession
+	if !a.storeOf("dumate").GetSession(id, &sess) {
+		return
+	}
+	sess.Status = "error"
+	sess.Error = err.Error()
+	_ = a.storeOf("dumate").PutSession(id, &sess, time.Minute)
+}
+
+// currentDumateLoginID 返回最近一次未过期的 DuMate 登录会话 id（没有则空串）。
+func (a *App) currentDumateLoginID() string {
+	st := a.storeOf("dumate")
+	id := st.Latest()
+	if id == "" || !st.HasSession(id) {
+		return ""
+	}
+	return id
 }
 
 func (p *dumatePlatform) Signin(ctx context.Context, a *App, acct *Account, force bool) signinResult {
@@ -786,18 +822,27 @@ func (a *App) dumatePlatformKeepalive(acct *Account) error {
 /* ------------------------------------------------------------------ */
 
 // runDuMateSessionKeepalive 是 DuMate 的「独立会话保活」：固定每 4 小时（每天 6 次）
-// 用 cookie 只读打一次 GET /api/dumate/points/loginBonusInfo，
-// 把 24 小时内的最大间隔压到 4 小时。
+// 用 cookie 打一次 GET /api/dumate/points/loginBonusInfo，把 24 小时内的最大间隔压到 4 小时。
 //
 // 设计约束（改动前先读这里）：
 //  1. 只读、幂等、无副作用：绝不发 POST /loginBonus（不签到），不写积分 / cookie /
 //     签到日期，也不碰 LastOkDate —— 它对上游和对本地下游都是纯读；
-//  2. 只遍历 dumate 平台自己的账号存储，绝不给 Trae / WorkBuddy / Qoder 发任何请求
+//  2. 默认顺带用 cookie 换一次 app token（DUMATE_KEEPALIVE_REFRESH_TOKEN，可关）。
+//     这是 2026-11-17 对齐 buddy-proxy 的关键改动：buddy-proxy 的 DuMate 账号「不掉线」
+//     的机制正是「token 只是缓存，临期就用 cookie 重换」（其 5 分钟巡检 + 请求前防线）。
+//     换 token 走 GET app/token/get，上游无任何写操作，与只读约束不冲突；
+//     它顺手解决两件事：① app token 8 小时过期后不再是死档（登录时换一次就再也不换）；
+//     ② console 会话持续被使用，不会因空闲窗口悄悄失效。
+//  3. 只遍历 dumate 平台自己的账号存储，绝不给 Trae / WorkBuddy / Qoder 发任何请求
 //     —— 那三个平台的令牌是轮换制，多发一次就可能把它们带进限流；
-//  3. 唯一例外：cookie 已失效（上游 401/403）时按现状标 token_dead，
+//  4. 唯一例外：cookie 已失效（上游 401/403 或 302 跳登录页）时按现状标 token_dead，
 //     提示「请重新登录」，只写 LastState / LastMsg / LastRun 三个字段，不触发登出。
+//  5. 换 token 若失败但**不是**登录态失效（上游抽风、限流等），不标 token_dead：
+//     活性判定以只读 bonusInfo 为准，token 失败只记日志，绝不冤枉账号。
 func (a *App) runDuMateSessionKeepalive(ctx context.Context) {
-	logf("🔁 DuMate 会话保活开始（只读 loginBonusInfo）")
+	logf("🔁 DuMate 会话保活开始（%s，每 %d 小时一次）",
+		map[bool]string{true: "换 token + 只读 loginBonusInfo", false: "只读 loginBonusInfo"}[a.cfg.DuMateKeepaliveRefreshToken],
+		a.cfg.duMateKeepaliveIntervalHours())
 	started := time.Now()
 
 	st := a.storeOf("dumate")
@@ -819,6 +864,26 @@ func (a *App) runDuMateSessionKeepalive(ctx context.Context) {
 			skipped++
 			continue
 		}
+
+		// 1) 换 app token（对齐 buddy-proxy 巡检；可用 env 关闭）
+		if a.cfg.DuMateKeepaliveRefreshToken {
+			if terr := a.dumateRefreshToken(ctx, acct); terr != nil {
+				if isDumateTokenDead(terr) {
+					acct.LastState = "token_dead"
+					acct.LastMsg = terr.Error()
+					acct.LastRun = time.Now().UnixMilli()
+					_ = a.dumatePut(acct)
+					dead++
+					logf("   ! DuMate %s: %s", acct.Label, acct.LastMsg)
+					continue
+				}
+				// 非登录态类失败：不标死，继续用只读 bonusInfo 判定活性
+				failed++
+				logf("   ! DuMate %s 换取 token 失败（不影响活性判定）：%s", acct.Label, terr.Error())
+			}
+		}
+
+		// 2) 只读探活（主判据）
 		if _, kerr := a.dumateGetBonusInfo(ctx, cookies); kerr != nil {
 			if isDumateTokenDead(kerr) {
 				acct.LastState = "token_dead"

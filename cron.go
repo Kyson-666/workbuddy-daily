@@ -56,7 +56,7 @@ func (a *App) StartScheduler(ctx context.Context) {
 // runScheduled 按配置的时间点分派任务，优先级自高到低：
 //  1. KeepaliveSlot        —— 通用令牌保活（KEEPALIVE_DAYS > 0 时才存在）
 //  2. SigninSlots          —— CRON_SCHEDULE，整轮签到
-//  3. DuMateKeepaliveSlots —— DuMate 专属只读会话保活
+//  3. DuMateKeepaliveSlots —— DuMate 专属会话保活（换 token + 只读 loginBonusInfo）
 //
 // 时间点配重时以序号小的为准：签到永远优先于保活，绝不会因为配重而漏签。
 func (a *App) runScheduled(slot string) {
