@@ -47,7 +47,7 @@ func TestPlatformRegistry(t *testing.T) {
 		{"trae", "Trae", "callback"},
 		{"wb", "WorkBuddy", "link"},
 		{"qoder", "Qoder", "link"},
-		{"dumate", "DuMate", "ext"},
+		{"dumate", "DuMate", "paste"},
 	}
 	for i, w := range want {
 		if got.Platforms[i].Key != w.key || got.Platforms[i].Label != w.label || got.Platforms[i].Flow != w.flow {

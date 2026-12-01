@@ -3,13 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,34 +17,46 @@ import (
 
 func dumateTestCookies() []dumateCookie {
 	return []dumateCookie{
-		{Name: cookieSession, Value: "sess-v", Domain: ".bce.baidu.com", Path: "/"},
-		{Name: cookieSessionID, Value: "sid-v", Domain: ".bce.baidu.com", Path: "/"},
+		{Name: cookieBDUSS, Value: "bduss-v", Domain: ".bce.baidu.com", Path: "/"},
+		{Name: cookieUserInfo, Value: `"user-info-v"`, Domain: ".bce.baidu.com", Path: "/"},
 		{Name: cookieAccountID, Value: "acct-1", Domain: ".bce.baidu.com", Path: "/"},
-		{Name: cookieDisplayName, Value: "%E6%B5%8B%E8%AF%95%E5%8F%B7", Domain: ".bce.baidu.com", Path: "/"},
-		{Name: "BDUSS", Value: "bduss-v", Domain: ".baidu.com", Path: "/"},
+		{Name: cookieDispName, Value: "%E6%B5%8B%E8%AF%95%E5%8F%B7", Domain: ".bce.baidu.com", Path: "/"},
+		{Name: "BAIDUID", Value: "baiduid-v", Domain: ".baidu.com", Path: "/"},
+	}
+}
+
+func mustNoErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("意外错误: %v", err)
 	}
 }
 
 func dumateTestAccount() *Account {
 	a := &Account{ID: "d1", Label: "DuMate 测试号"}
-	arr := cookiesToAny(dumateTestCookies())
-	a.Ext = map[string]any{"cookies": arr, "accountId": "acct-1"}
+	a.Ext = map[string]any{"cookies": cookiesToAny(dumateTestCookies()), "accountId": "user-info-v"}
 	return a
 }
 
-// dumateUpstream 假上游：可配置签到状态与 POST 行为
+// dumateUpstream 假上游：GET 状态 + POST 领取。
+// mode 控制异常形态："" 正常 / "html" 返回登录页 / "redirect" 返回 redirect 消息。
 type dumateUpstream struct {
-	issued       bool // loginBonusInfo.result.hasIssued
-	totalTimes   int
-	totalPoints  float64
-	claimCalls   int
-	claimStatus  int            // POST 的 HTTP 状态码
-	claimBody    map[string]any // POST 的返回体
-	tokenCalls   int
-	tokenOK      bool
-	tokenStatus  int // 非 0 时按该状态码回 token 接口（模拟上游抽风，非 401）
-	tokenExpired string
-	infoCalls    int // GET loginBonusInfo 次数
+	issued      bool
+	totalTimes  int
+	totalPoints float64
+
+	infoCalls   int
+	claimCalls  int
+	claimStatus int
+	claimBody   map[string]any
+	infoStatus  int    // 非 0 时按该状态码回状态接口
+	mode        string // "" / "html" / "redirect"
+
+	markIssuedOnClaim bool // 领取调用时把 issued 翻 true（模拟别的设备抢先签了）
+	lastCSRF    string
+	lastXRW     string
+	lastOrigin  string
+	lastReferer string
 }
 
 func (u *dumateUpstream) handler(t *testing.T) http.HandlerFunc {
@@ -56,19 +64,40 @@ func (u *dumateUpstream) handler(t *testing.T) http.HandlerFunc {
 		switch r.URL.Path {
 		case epDumateLoginBonusInfo:
 			u.infoCalls++
-			if r.Header.Get("Cookie") == "" {
-				t.Errorf("loginBonusInfo 缺 Cookie 头")
-			}
 			if r.Method != http.MethodGet {
 				t.Errorf("loginBonusInfo 应为 GET，收到 %s", r.Method)
 			}
-			// signInDays 动态：issued 时含今天，否则只含昨天——避免复读误判
-			days := []string{"2026-11-12"}
+			if r.Header.Get("Cookie") == "" {
+				t.Errorf("loginBonusInfo 缺 Cookie 头")
+			}
+			u.lastCSRF = r.Header.Get("csrftoken")
+			u.lastXRW = r.Header.Get("X-Requested-With")
+			u.lastOrigin = r.Header.Get("Origin")
+			u.lastReferer = r.Header.Get("Referer")
+			if u.infoStatus != 0 && u.infoStatus != 200 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(u.infoStatus)
+				writeTestJSON(w, map[string]any{"code": u.infoStatus, "message": "upstream error"})
+				return
+			}
+			switch u.mode {
+			case "html":
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = io.WriteString(w, "<!DOCTYPE html><html><body>百度智能云登录</body></html>")
+				return
+			case "redirect":
+				writeTestJSON(w, map[string]any{
+					"success": false,
+					"message": map[string]any{"redirect": "https://login.bce.baidu.com/?redirect=x"},
+				})
+				return
+			}
+			days := []string{"2026-11-20"}
 			if u.issued {
-				days = append(days, "2026-11-13")
+				days = append(days, bjDay(time.Now().UnixMilli(), time.FixedZone("CST", 8*3600)))
 			}
 			writeTestJSON(w, map[string]any{
-				"code": 0, "success": true,
+				"success": true,
 				"result": map[string]any{
 					"totalTimes":  u.totalTimes,
 					"totalPoints": u.totalPoints,
@@ -77,43 +106,30 @@ func (u *dumateUpstream) handler(t *testing.T) http.HandlerFunc {
 				},
 			})
 		case epDumateLoginBonus:
+			u.claimCalls++
 			if r.Method != http.MethodPost {
 				t.Errorf("loginBonus 应为 POST，收到 %s", r.Method)
 			}
-			u.claimCalls++
+			if r.Header.Get("csrftoken") == "" {
+				t.Errorf("领取请求缺 csrftoken 头")
+			}
 			if u.claimStatus != 0 && u.claimStatus != 200 {
-				body, _ := json.Marshal(map[string]any{"code": "RateLimit", "message": "too many"})
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(u.claimStatus)
-				_, _ = w.Write(body)
+				writeTestJSON(w, map[string]any{"code": u.claimStatus, "message": "too many"})
 				return
 			}
 			if u.claimBody != nil {
+				if u.markIssuedOnClaim {
+					u.issued = true
+				}
 				writeTestJSON(w, u.claimBody)
 				return
 			}
-			// 默认模拟成功：hasIssued 翻转
 			u.issued = true
 			u.totalTimes++
 			u.totalPoints += 500
-			writeTestJSON(w, map[string]any{"code": 0, "success": true, "result": true})
-		case epDumateTokenGet:
-			u.tokenCalls++
-			if u.tokenStatus != 0 && u.tokenStatus != 200 {
-				// 上游抽风（非 401/403）：不是登录态失效
-				w.WriteHeader(u.tokenStatus)
-				writeTestJSON(w, map[string]any{"code": u.tokenStatus, "message": "upstream hiccup"})
-				return
-			}
-			if !u.tokenOK {
-				w.WriteHeader(http.StatusUnauthorized)
-				writeTestJSON(w, map[string]any{"code": 401, "message": "unauthorized"})
-				return
-			}
-			writeTestJSON(w, map[string]any{
-				"code": 0, "success": true,
-				"result": map[string]any{"token": "APP-TOKEN-1", "expired_at": u.tokenExpired},
-			})
+			writeTestJSON(w, map[string]any{"success": true, "result": true})
 		default:
 			t.Errorf("未知路径 %s", r.URL.Path)
 			writeTestJSON(w, map[string]any{"code": 404})
@@ -129,20 +145,13 @@ func withDumateUpstream(t *testing.T, u *dumateUpstream) func() {
 	return func() { dumateConsole = old; srv.Close() }
 }
 
-func mustNoErr(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatalf("意外错误: %v", err)
-	}
-}
-
 /* ------------------------------------------------------------------ */
-/* cookie 解析                                                          */
+/* cookie 解析与请求头                                                   */
 /* ------------------------------------------------------------------ */
 
 func TestDumateParseCookiesArray(t *testing.T) {
-	got := parseDumateCookies(`[{"name":"bce-session","value":"v1"},{"name":"bce-sessionid","value":"v2"}]`)
-	if len(got) != 2 || got[0].Name != "bce-session" || got[0].Value != "v1" {
+	got := parseDumateCookies(`[{"name":"BDUSS","value":"v1"},{"name":"bce-user-info","value":"v2"}]`)
+	if len(got) != 2 || got[0].Name != "BDUSS" || got[0].Value != "v1" {
 		t.Fatalf("数组解析失败: %+v", got)
 	}
 }
@@ -155,9 +164,17 @@ func TestDumateParseCookiesWrapper(t *testing.T) {
 }
 
 func TestDumateParseCookiesHeader(t *testing.T) {
-	got := parseDumateCookies(`bce-session=v1; bce-sessionid=v2`)
+	got := parseDumateCookies(`BDUSS=v1; bce-user-info=v2`)
 	if len(got) != 2 || got[0].Value != "v1" {
 		t.Fatalf("头格式解析失败: %+v", got)
+	}
+}
+
+func TestDumateParseCookiesCurl(t *testing.T) {
+	curl := `curl 'https://console.bce.baidu.com/api/dumate/points/loginBonusInfo' -H 'Cookie: BDUSS=abc; bce-user-info=def'`
+	got := parseDumateCookies(curl)
+	if len(got) != 2 || got[0].Name != "BDUSS" || got[1].Name != "bce-user-info" {
+		t.Fatalf("cURL 解析失败: %+v", got)
 	}
 }
 
@@ -170,11 +187,65 @@ func TestDumateParseCookiesEmpty(t *testing.T) {
 	}
 }
 
+// 关键头：csrftoken 必须等于 bce-user-info 去掉外层引号，且带 XMLHttpRequest/Origin。
+func TestDumateHeadersCSRFAndOrigin(t *testing.T) {
+	app := newTestApp(t)
+	h := app.dumateHeaders(dumateTestCookies())
+	if h["csrftoken"] != "user-info-v" {
+		t.Fatalf("csrftoken 应去掉外层引号，得到 %q", h["csrftoken"])
+	}
+	if h["X-Requested-With"] != "XMLHttpRequest" {
+		t.Fatalf("缺 X-Requested-With: %q", h["X-Requested-With"])
+	}
+	if h["Origin"] != dumateConsoleBase || h["Referer"] != dumateConsoleBase+"/" {
+		t.Fatalf("Origin/Referer 不对: %q %q", h["Origin"], h["Referer"])
+	}
+	if !strings.Contains(h["Cookie"], "BDUSS=bduss-v") {
+		t.Fatalf("Cookie 头应含 BDUSS: %q", h["Cookie"])
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* 鉴权失效判定矩阵                                                      */
+/* ------------------------------------------------------------------ */
+
+func TestDumateAuthClassify(t *testing.T) {
+	// 200 + HTML → 真失效
+	if failed, _ := dumateClassifyAuth(httpResult{Status: 200, Text: "<!DOCTYPE html><html>"}); !failed {
+		t.Fatal("200 + HTML 应判登录失效")
+	}
+	// 200 + 非 JSON → 真失效
+	if failed, _ := dumateClassifyAuth(httpResult{Status: 200, Text: "not json"}); !failed {
+		t.Fatal("200 + 非 JSON 应判登录失效")
+	}
+	// redirect 消息 → 真失效
+	res := httpResult{Status: 200, JSON: map[string]any{
+		"success": false, "message": map[string]any{"redirect": "https://login.bce.baidu.com/x"},
+	}}
+	if failed, _ := dumateClassifyAuth(res); !failed {
+		t.Fatal("redirect 消息应判登录失效")
+	}
+	// 401/403 → 真失效
+	if failed, _ := dumateClassifyAuth(httpResult{Status: 401}); !failed {
+		t.Fatal("401 应判登录失效")
+	}
+	// 5xx → 不是登录问题
+	res = httpResult{Status: 500, JSON: map[string]any{"code": 500, "message": "boom"}}
+	if failed, why := dumateClassifyAuth(res); failed {
+		t.Fatalf("5xx 不应判登录失效: %s", why)
+	}
+	// 正常 JSON → 不是
+	res = httpResult{Status: 200, JSON: map[string]any{"success": true, "result": map[string]any{}}}
+	if failed, _ := dumateClassifyAuth(res); failed {
+		t.Fatal("正常响应不应判登录失效")
+	}
+}
+
 /* ------------------------------------------------------------------ */
 /* 签到状态机矩阵                                                       */
 /* ------------------------------------------------------------------ */
 
-// A 首次签到成功（+500）
+// A 首次签到成功（+500），并且请求带齐 csrftoken / XMLHttpRequest / Origin
 func TestDumateSigninChecked(t *testing.T) {
 	app := newTestApp(t)
 	acct := dumateTestAccount()
@@ -190,15 +261,43 @@ func TestDumateSigninChecked(t *testing.T) {
 	if res.Points == nil || *res.Points != 500 {
 		t.Fatalf("期望 +500，得到 %v", res.Points)
 	}
-	if acct.LastOkDate == "" || acct.TotalSigned != 1 || acct.TotalCredit != 500 {
+	today := bjDay(time.Now().UnixMilli(), app.cfg.Loc)
+	if acct.LastOkDate != today || acct.TotalSigned != 1 || acct.TotalCredit != 500 {
 		t.Fatalf("状态落盘不对: okDate=%q signed=%d credit=%v", acct.LastOkDate, acct.TotalSigned, acct.TotalCredit)
 	}
-	if u.claimCalls != 1 {
-		t.Fatalf("POST 应只调一次，实际 %d", u.claimCalls)
+	if u.claimCalls != 1 || u.infoCalls != 2 {
+		t.Fatalf("应 1 次领取 + 2 次状态（签前/签后），实际 %d/%d", u.claimCalls, u.infoCalls)
+	}
+	if u.lastCSRF != "user-info-v" || u.lastXRW != "XMLHttpRequest" || u.lastOrigin != dumateConsoleBase {
+		t.Fatalf("请求头不完整: csrf=%q xrw=%q origin=%q", u.lastCSRF, u.lastXRW, u.lastOrigin)
 	}
 }
 
-// B 当日重复签到 → skipped，不打上游
+// B 今日已签 → already，**不发写请求**
+func TestDumateSigninAlreadyIssued(t *testing.T) {
+	app := newTestApp(t)
+	acct := dumateTestAccount()
+	mustNoErr(t, app.dumateAppend(acct))
+
+	u := &dumateUpstream{issued: true, totalTimes: 3, totalPoints: 1500}
+	defer withDumateUpstream(t, u)()
+
+	res := app.dumateSigninOne(context.Background(), acct, false)
+	if res.State != "already" {
+		t.Fatalf("期望 already，得到 %s（%s）", res.State, res.Msg)
+	}
+	if u.claimCalls != 0 {
+		t.Fatalf("已签不应发 POST，实际 %d 次", u.claimCalls)
+	}
+	if acct.LastOkDate == "" || acct.TotalSigned != 0 {
+		t.Fatalf("already 应记 LastOkDate 但不计积分: okDate=%q signed=%d", acct.LastOkDate, acct.TotalSigned)
+	}
+	if acct.Credits == nil || *acct.Credits != 1500 {
+		t.Fatalf("应记录累计积分: %v", acct.Credits)
+	}
+}
+
+// C 本地已记录今日完成 → skipped，零请求
 func TestDumateSigninSkippedToday(t *testing.T) {
 	app := newTestApp(t)
 	acct := dumateTestAccount()
@@ -212,506 +311,280 @@ func TestDumateSigninSkippedToday(t *testing.T) {
 	if res.State != "skipped" {
 		t.Fatalf("期望 skipped，得到 %s", res.State)
 	}
-	if u.claimCalls != 0 {
-		t.Fatalf("skip 时不应调 POST")
+	if u.infoCalls != 0 || u.claimCalls != 0 {
+		t.Fatalf("skipped 不应发任何请求: info=%d claim=%d", u.infoCalls, u.claimCalls)
 	}
 }
 
-// C hasIssued=true → already（硬规则：不 POST）
-func TestDumateSigninAlreadyIssued(t *testing.T) {
-	app := newTestApp(t)
-	acct := dumateTestAccount()
-	mustNoErr(t, app.dumateAppend(acct))
-
-	u := &dumateUpstream{issued: true, totalTimes: 2, totalPoints: 1000}
-	defer withDumateUpstream(t, u)()
-
-	res := app.dumateSigninOne(context.Background(), acct, false)
-	if res.State != "already" {
-		t.Fatalf("期望 already，得到 %s", res.State)
-	}
-	if u.claimCalls != 0 {
-		t.Fatalf("hasIssued=true 不应调 POST（硬规则），实际 %d 次", u.claimCalls)
-	}
-}
-
-// C2 POST 报错但复读确认已签（客户端抢先）→ already
+// D 领取报错但复读显示已签（被客户端抢先）→ already，不虚报 +500
 func TestDumateSigninPreempted(t *testing.T) {
 	app := newTestApp(t)
 	acct := dumateTestAccount()
 	mustNoErr(t, app.dumateAppend(acct))
 
-	// POST 返回上游「重复签到」形态：HTTP 200 + 字符串 code
-	u := &dumateUpstream{issued: false, totalTimes: 1, totalPoints: 500,
-		claimBody: map[string]any{"success": false, "code": "InternalServerError", "message": map[string]any{"global": "服务器内部错误"}}}
+	// 领取报错，但复读时上游已显示已签（别的设备抢先签完）
+	u := &dumateUpstream{
+		issued: false, totalPoints: 500, markIssuedOnClaim: true,
+		claimBody: map[string]any{"success": false, "message": "今天已领取过啦"},
+	}
 	defer withDumateUpstream(t, u)()
 
 	res := app.dumateSigninOne(context.Background(), acct, false)
-	// 我们的假上游没有翻转 hasIssued，复读确认未签 → error（重试耗尽）
-	if res.State != "error" {
-		t.Fatalf("复读确认未签时期望 error，得到 %s（%s）", res.State, res.Msg)
+	if res.State != "already" {
+		t.Fatalf("期望 already，得到 %s（%s）", res.State, res.Msg)
 	}
-	// 换成 POST 后翻转（抢先完成）：复读确认已签 → already
-	u2 := &dumateUpstream{issued: false, totalTimes: 1, totalPoints: 500,
-		claimBody: map[string]any{"success": false, "code": "InternalServerError", "message": map[string]any{"global": "服务器内部错误"}}}
-	defer withDumateUpstream(t, u2)()
-	// 让假上游在 POST 时翻转状态
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case epDumateLoginBonus:
-			u2.claimCalls++
-			u2.issued = true // 模拟客户端其实签上了
-			writeTestJSON(w, u2.claimBody)
-		case epDumateLoginBonusInfo:
-			writeTestJSON(w, map[string]any{"code": 0, "success": true, "result": map[string]any{
-				"totalTimes": 2, "totalPoints": 1000, "hasIssued": u2.issued, "signInDays": []string{"2026-11-13"}}})
-		}
-	}))
-	old := dumateConsole
-	dumateConsole = srv.URL
-	defer func() { dumateConsole = old; srv.Close() }()
-
-	res2 := app.dumateSigninOne(context.Background(), acct, false)
-	if res2.State != "already" {
-		t.Fatalf("复读确认已签时期望 already，得到 %s（%s）", res2.State, res2.Msg)
+	if acct.TotalCredit != 0 {
+		t.Fatalf("被抢先不应计 +500，实际 %v", acct.TotalCredit)
 	}
 }
 
-// D cookie 缺失 → token_dead
+// E 领取失败且确实没签上 → error，保留上游原文
+func TestDumateSigninClaimFailed(t *testing.T) {
+	app := newTestApp(t)
+	acct := dumateTestAccount()
+	mustNoErr(t, app.dumateAppend(acct))
+
+	u := &dumateUpstream{
+		issued: false, totalPoints: 500,
+		claimBody: map[string]any{"success": false, "message": "活动太火爆，请稍后再试"},
+	}
+	defer withDumateUpstream(t, u)()
+
+	res := app.dumateSigninOne(context.Background(), acct, false)
+	if res.State != "error" {
+		t.Fatalf("期望 error，得到 %s（%s）", res.State, res.Msg)
+	}
+	if !strings.Contains(res.Msg, "活动太火爆") {
+		t.Fatalf("错误应保留上游原文: %s", res.Msg)
+	}
+	if acct.LastOkDate != "" {
+		t.Fatalf("失败不应记 LastOkDate: %q", acct.LastOkDate)
+	}
+}
+
+// F 缺关键 cookie → token_dead（本地判定，零请求）
 func TestDumateSigninNoCookie(t *testing.T) {
 	app := newTestApp(t)
-	acct := &Account{ID: "d2", Label: "无 cookie"} // 无 Ext
+	acct := &Account{ID: "d2", Label: "缺 cookie"}
+	acct.Ext = map[string]any{"cookies": cookiesToAny([]dumateCookie{{Name: "BAIDUID", Value: "x"}})}
 	mustNoErr(t, app.dumateAppend(acct))
 
 	u := &dumateUpstream{}
 	defer withDumateUpstream(t, u)()
 
 	res := app.dumateSigninOne(context.Background(), acct, false)
-	if res.State != "token_dead" {
-		t.Fatalf("期望 token_dead，得到 %s", res.State)
+	if res.State != "token_dead" || !strings.Contains(res.Msg, "BDUSS") {
+		t.Fatalf("期望 token_dead 且提示缺 BDUSS，得到 %s（%s）", res.State, res.Msg)
+	}
+	if u.infoCalls != 0 {
+		t.Fatal("缺 cookie 不应发请求")
 	}
 }
 
-// E 429 限流 → rate + 冷却
-func TestDumateSigninRateLimited(t *testing.T) {
+// G 上游返回登录页 HTML → token_dead（这就是「看起来掉线」的真实形态）
+func TestDumateSigninLoginPage(t *testing.T) {
 	app := newTestApp(t)
 	acct := dumateTestAccount()
 	mustNoErr(t, app.dumateAppend(acct))
 
-	u := &dumateUpstream{claimStatus: http.StatusTooManyRequests}
+	u := &dumateUpstream{mode: "html"}
 	defer withDumateUpstream(t, u)()
 
 	res := app.dumateSigninOne(context.Background(), acct, false)
-	if res.State != "rate" {
-		t.Fatalf("期望 rate，得到 %s（%s）", res.State, res.Msg)
+	if res.State != "token_dead" {
+		t.Fatalf("期望 token_dead，得到 %s（%s）", res.State, res.Msg)
 	}
-	if acct.CooldownUntil == 0 {
-		t.Fatalf("限流应设置冷却时间")
-	}
-	if u.claimCalls != 1 {
-		t.Fatalf("429 不应重试，实际 POST %d 次", u.claimCalls)
+	if u.claimCalls != 0 {
+		t.Fatal("登录失效不应再发领取请求")
 	}
 }
 
-// F 签到端点 500 → 重试后 error
-func TestDumateSigninServer500(t *testing.T) {
+// H 上游 5xx → error（不是登录失效，不冤枉账号）
+func TestDumateSigninServerError(t *testing.T) {
 	app := newTestApp(t)
 	acct := dumateTestAccount()
 	mustNoErr(t, app.dumateAppend(acct))
 
-	u := &dumateUpstream{claimStatus: http.StatusInternalServerError}
+	u := &dumateUpstream{infoStatus: 502}
 	defer withDumateUpstream(t, u)()
 
 	res := app.dumateSigninOne(context.Background(), acct, false)
 	if res.State != "error" {
-		t.Fatalf("期望 error，得到 %s", res.State)
+		t.Fatalf("期望 error，得到 %s（%s）", res.State, res.Msg)
 	}
-	if u.claimCalls < 2 {
-		t.Fatalf("非 429 错误应重试，实际 POST %d 次", u.claimCalls)
-	}
-}
-
-// G 上游 401 → token_dead
-func TestDumateSigninUnauthorized(t *testing.T) {
-	app := newTestApp(t)
-	acct := dumateTestAccount()
-	mustNoErr(t, app.dumateAppend(acct))
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == epDumateLoginBonusInfo {
-			w.WriteHeader(http.StatusUnauthorized)
-			writeTestJSON(w, map[string]any{"code": 401})
-			return
-		}
-		t.Errorf("401 后不应继续调 %s", r.URL.Path)
-	}))
-	old := dumateConsole
-	dumateConsole = srv.URL
-	defer func() { dumateConsole = old; srv.Close() }()
-
-	res := app.dumateSigninOne(context.Background(), acct, false)
-	if res.State != "token_dead" {
-		t.Fatalf("期望 token_dead，得到 %s", res.State)
+	if acct.LastState != "error" {
+		t.Fatalf("LastState 应为 error: %q", acct.LastState)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* 多账号隔离                                                           */
-/* ------------------------------------------------------------------ */
-
+// I 多账号互不影响
 func TestDumateMultiAccountIsolation(t *testing.T) {
 	app := newTestApp(t)
-	acct1 := dumateTestAccount()
-	acct2 := dumateTestAccount()
-	acct2.ID = "d3"
-	// 改第二账号的 accountId，验证各自独立
-	arr := cookiesToAny(dumateTestCookies())
-	for _, m := range arr {
-		mm := m.(map[string]any)
-		if mm["name"] == cookieAccountID {
-			mm["value"] = "acct-2"
-		}
-	}
-	acct2.Ext = map[string]any{"cookies": arr, "accountId": "acct-2"}
-	mustNoErr(t, app.dumateAppend(acct1))
-	mustNoErr(t, app.dumateAppend(acct2))
+	a1 := dumateTestAccount()
+	a2 := dumateTestAccount()
+	a2.ID, a2.Label = "d3", "第二账号"
+	mustNoErr(t, app.dumateAppend(a1))
+	mustNoErr(t, app.dumateAppend(a2))
 
-	if acct1.Ext["accountId"] == acct2.Ext["accountId"] {
-		t.Fatalf("两账号 accountId 不应相同")
+	// 只让 d1 打上游成功，d3 的 cookie 不完整 → 本地判死
+	a2.Ext = map[string]any{"cookies": cookiesToAny([]dumateCookie{{Name: cookieBDUSS, Value: "x"}})}
+	mustNoErr(t, app.dumatePut(a2))
+
+	u := &dumateUpstream{issued: false, totalPoints: 0}
+	defer withDumateUpstream(t, u)()
+
+	r1 := app.dumateSigninOne(context.Background(), a1, false)
+	r2 := app.dumateSigninOne(context.Background(), a2, false)
+	if r1.State != "checked" {
+		t.Fatalf("d1 应成功，得到 %s（%s）", r1.State, r1.Msg)
+	}
+	if r2.State != "token_dead" {
+		t.Fatalf("d3 应 token_dead，得到 %s", r2.State)
+	}
+	if u.claimCalls != 1 {
+		t.Fatalf("只有 d1 应领取，实际 %d 次", u.claimCalls)
+	}
+}
+
+// J 同一身份重复绑定 → 只更新不新建，标签优先取 display-name
+func TestDumatePersistIdempotent(t *testing.T) {
+	app := newTestApp(t)
+	u := &dumateUpstream{issued: true, totalPoints: 500}
+	defer withDumateUpstream(t, u)()
+
+	first, err := app.dumatePersist(context.Background(), dumateTestCookies())
+	mustNoErr(t, err)
+	if first.Label != "测试号" {
+		t.Fatalf("备注应取 display-name 解码值，得到 %q", first.Label)
+	}
+	second, err := app.dumatePersist(context.Background(), dumateTestCookies())
+	mustNoErr(t, err)
+	if second.ID != first.ID {
+		t.Fatalf("同身份应复用账号: %s vs %s", second.ID, first.ID)
 	}
 	list, err := app.storeOf("dumate").ListMeta()
 	mustNoErr(t, err)
-	if len(list) != 2 {
-		t.Fatalf("期望 2 个账号，得到 %d", len(list))
-	}
-	got1, _ := app.dumateGet(acct1.ID)
-	got2, _ := app.dumateGet(acct2.ID)
-	if got1 == nil || got2 == nil {
-		t.Fatalf("账号读取失败")
-	}
-	c1 := cookieHeaderOf(app.dumateCookiesOf(got1))
-	c2 := cookieHeaderOf(app.dumateCookiesOf(got2))
-	if !strings.Contains(c1, "acct-1") || !strings.Contains(c2, "acct-2") {
-		t.Fatalf("cookie 未隔离: %q vs %q", c1, c2)
-	}
-}
-
-/* ------------------------------------------------------------------ */
-/* token 换取与 Keepalive                                               */
-/* ------------------------------------------------------------------ */
-
-func TestDumateFetchToken(t *testing.T) {
-	app := newTestApp(t)
-	cookies := dumateTestCookies()
-	u := &dumateUpstream{tokenOK: true, tokenExpired: "2026-11-14T00:00:00Z"}
-	defer withDumateUpstream(t, u)()
-
-	token, exp, acctID, err := app.dumateFetchAppToken(context.Background(), cookies)
-	mustNoErr(t, err)
-	if token != "APP-TOKEN-1" {
-		t.Fatalf("token 错误: %q", token)
-	}
-	if exp == 0 {
-		t.Fatalf("expired_at 应被解析")
-	}
-	if acctID != "acct-1" {
-		t.Fatalf("accountId 应来自 cookie，得到 %q", acctID)
-	}
-}
-
-func TestDumateKeepaliveRefresh(t *testing.T) {
-	app := newTestApp(t)
-	acct := dumateTestAccount()
-	acct.AccessToken = "old-token"
-	acct.AccessExp = time.Now().Add(1 * time.Hour).Unix() // 快到期，触发刷新
-	mustNoErr(t, app.dumateAppend(acct))
-
-	u := &dumateUpstream{tokenOK: true, tokenExpired: "2026-11-14T00:00:00Z"}
-	defer withDumateUpstream(t, u)()
-
-	mustNoErr(t, app.dumatePlatformKeepalive(acct))
-	if acct.AccessToken != "APP-TOKEN-1" {
-		t.Fatalf("Keepalive 应更新 token，得到 %q", acct.AccessToken)
-	}
-	// 存回盘验证
-	got, err := app.dumateGet(acct.ID)
-	mustNoErr(t, err)
-	if got.AccessToken != "APP-TOKEN-1" {
-		t.Fatalf("token 应已落盘")
-	}
-}
-
-func TestDumateKeepaliveSkipFresh(t *testing.T) {
-	app := newTestApp(t)
-	acct := dumateTestAccount()
-	acct.AccessToken = "fresh"
-	acct.AccessExp = time.Now().Add(24 * time.Hour).Unix()
-	mustNoErr(t, app.dumateAppend(acct))
-
-	u := &dumateUpstream{tokenOK: true}
-	defer withDumateUpstream(t, u)()
-
-	mustNoErr(t, app.dumatePlatformKeepalive(acct))
-	if u.tokenCalls != 0 {
-		t.Fatalf("令牌未到期不应刷新")
-	}
-}
-
-/* ------------------------------------------------------------------ */
-/* 扩展回传入库（幂等）                                                  */
-/* ------------------------------------------------------------------ */
-
-func TestDumatePersistIdempotent(t *testing.T) {
-	app := newTestApp(t)
-	u := &dumateUpstream{tokenOK: true, tokenExpired: "2026-11-14T00:00:00Z"}
-	defer withDumateUpstream(t, u)()
-
-	cookies := dumateTestCookies()
-	first, err := app.dumatePersist(context.Background(), cookies)
-	mustNoErr(t, err)
-	second, err := app.dumatePersist(context.Background(), cookies)
-	mustNoErr(t, err)
-	if first.ID != second.ID {
-		t.Fatalf("同账号重复登录应复用既有账号: %s vs %s", first.ID, second.ID)
-	}
-	list, _ := app.storeOf("dumate").ListMeta()
 	if len(list) != 1 {
-		t.Fatalf("同账号应只存一条，实际 %d", len(list))
+		t.Fatalf("不应新建重复账号，实际 %d 条", len(list))
 	}
 }
+
+/* ------------------------------------------------------------------ */
+/* 登录链路 / 平台元数据 / claim 路由                                     */
+/* ------------------------------------------------------------------ */
 
 func TestDumateCompleteLogin(t *testing.T) {
 	app := newTestApp(t)
-	u := &dumateUpstream{tokenOK: true, tokenExpired: "2026-11-14T00:00:00Z"}
+	u := &dumateUpstream{issued: false, totalPoints: 1000}
 	defer withDumateUpstream(t, u)()
 
-	p := &dumatePlatform{}
-	// 数组形态
-	out, err := p.CompleteLogin(context.Background(), app, "", LoginInput{Text: `[{"name":"bce-session","value":"s"},{"name":"bce-sessionid","value":"i"},{"name":"bce-login-accountid","value":"acct-1"},{"name":"bce-login-display-name","value":"%E5%AF%92%E6%9C%88"}]`})
+	h, err := app.byKey("dumate").StartLogin(context.Background(), app)
+	mustNoErr(t, err)
+	if h.ID == "" {
+		t.Fatal("会话 id 为空")
+	}
+	var sess dumateLoginSession
+	if !app.storeOf("dumate").GetSession(h.ID, &sess) {
+		t.Fatal("登录会话未落库")
+	}
+
+	out, err := app.byKey("dumate").CompleteLogin(context.Background(), app, h.ID,
+		LoginInput{Text: "BDUSS=abc; bce-user-info=def; bce-login-display-name=test"})
 	mustNoErr(t, err)
 	if out.ID == "" || out.Label == "" {
-		t.Fatalf("登录结果缺失: %+v", out)
+		t.Fatalf("绑定产物不完整: %+v", out)
 	}
-	// 头格式兜底
-	out2, err := p.CompleteLogin(context.Background(), app, "", LoginInput{Text: `bce-session=s2; bce-sessionid=i2; bce-login-accountid=acct-1`})
+
+	poll, err := app.byKey("dumate").PollLogin(context.Background(), app, h.ID)
 	mustNoErr(t, err)
-	if out2.ID != out.ID {
-		t.Fatalf("头格式登录应复用同账号: %s vs %s", out2.ID, out.ID)
+	if poll.Status != "ok" || poll.Label != out.Label {
+		t.Fatalf("会话应回调 ok: %+v", poll)
 	}
-	// 无 cookie 报错
-	if _, err := p.CompleteLogin(context.Background(), app, "", LoginInput{Text: "garbage"}); err == nil {
-		t.Fatalf("垃圾输入应报错")
+
+	// 过期会话 → expired
+	poll, err = app.byKey("dumate").PollLogin(context.Background(), app, "no-such")
+	mustNoErr(t, err)
+	if poll.Status != "expired" {
+		t.Fatalf("未知会话应 expired，得到 %s", poll.Status)
 	}
 }
 
-func TestDumateErrTextStringCode(t *testing.T) {
-	res := httpResult{
-		Status: 200,
-		JSON: map[string]any{
-			"success": false,
-			"code":    "InternalServerError",
-			"message": map[string]any{"global": "服务器内部错误"},
-		},
+// 绑定失败要写回会话（控制台轮询能立刻看到原因）
+func TestDumateLoginErrorWriteback(t *testing.T) {
+	app := newTestApp(t)
+	u := &dumateUpstream{}
+	defer withDumateUpstream(t, u)()
+
+	h, _ := app.byKey("dumate").StartLogin(context.Background(), app)
+	// 1) 缺关键 cookie
+	_, err := app.byKey("dumate").CompleteLogin(context.Background(), app, h.ID, LoginInput{Text: "BAIDUID=x"})
+	if err == nil || !strings.Contains(err.Error(), "BDUSS") {
+		t.Fatalf("缺关键 cookie 应明确提示: %v", err)
 	}
-	msg := dumateErrText(res, "签到未成功")
-	if !strings.Contains(msg, "InternalServerError") || !strings.Contains(msg, "服务器内部错误") {
-		t.Fatalf("错误文本应含字符串 code 与 global 消息: %q", msg)
+	poll, _ := app.byKey("dumate").PollLogin(context.Background(), app, h.ID)
+	if poll.Status != "error" {
+		t.Fatalf("会话应回调 error: %+v", poll)
+	}
+
+	// 2) cookie 全但上游不认
+	u2 := &dumateUpstream{mode: "html"}
+	defer withDumateUpstream(t, u2)()
+	h2, _ := app.byKey("dumate").StartLogin(context.Background(), app)
+	_, err = app.byKey("dumate").CompleteLogin(context.Background(), app, h2.ID,
+		LoginInput{Text: "BDUSS=x; bce-user-info=y"})
+	if err == nil || !isDumateTokenDead(err) || !strings.Contains(err.Error(), "cookie 验证失败") {
+		t.Fatalf("无效 cookie 应验证失败: %v", err)
+	}
+	poll, _ = app.byKey("dumate").PollLogin(context.Background(), app, h2.ID)
+	if poll.Status != "error" {
+		t.Fatalf("会话应回调 error: %+v", poll)
 	}
 }
-
-/* ------------------------------------------------------------------ */
-/* 平台注册表接入                                                       */
-/* ------------------------------------------------------------------ */
 
 func TestDumatePlatformRegistry(t *testing.T) {
 	app := newTestApp(t)
 	p := app.byKey("dumate")
 	if p == nil {
-		t.Fatalf("dumate 平台未注册")
+		t.Fatal("dumate 平台未注册")
 	}
 	if p.Key() != "dumate" || p.Label() != "DuMate" {
 		t.Fatalf("平台元数据不对: %s/%s", p.Key(), p.Label())
 	}
-	if p.Flow() != FlowExt {
-		t.Fatalf("期望 FlowExt，得到 %s", p.Flow())
+	if p.Flow() != FlowPaste {
+		t.Fatalf("期望 FlowPaste，得到 %s", p.Flow())
 	}
 	if got := p.Metrics(); len(got) == 0 || got[0].K != "totalCredit" {
 		t.Fatalf("指标列不对（应展示累计积分）: %+v", got)
 	}
-	h, err := p.StartLogin(context.Background(), app)
-	mustNoErr(t, err)
-	if h.ID == "" {
-		t.Fatalf("登录会话 ID 为空")
-	}
-	var sess dumateLoginSession
-	if !app.storeOf("dumate").GetSession(h.ID, &sess) {
-		t.Fatalf("登录会话未落库")
-	}
-	if _, err := p.PollLogin(context.Background(), app, h.ID); err != nil {
-		t.Fatalf("轮询失败: %v", err)
-	}
-	// 签到接口在注册表路由上可达（401 拦截即证明路由已挂）
-	srv := httptest.NewServer(app)
-	defer srv.Close()
-	resp, err := http.Get(srv.URL + "/dumate/api/list")
-	mustNoErr(t, err)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("无 token 请求 /dumate/api/list 期望 401，得到 %d", resp.StatusCode)
-	}
 }
 
-func TestDumateTokenDeadError(t *testing.T) {
-	if !isDumateTokenDead(errDumateTokenDead) {
-		t.Fatalf("errors.Is 判断失败")
-	}
-	if isDumateTokenDead(errors.New("other")) {
-		t.Fatalf("普通错误不应判为 token_dead")
-	}
-}
-
-/* ------------------------------------------------------------------ */
-/* 扩展托管：白名单 / 播种 / 鉴权一致性（回补自验证报告建议）              */
-/* ------------------------------------------------------------------ */
-
-func TestDumateExtAllowed(t *testing.T) {
-	ok := []string{"dumate-extension.zip", "pkg.CRX", "a-b.c.zip"}
-	for _, n := range ok {
-		if !dumateExtAllowed(n) {
-			t.Fatalf("%q 应通过白名单", n)
-		}
-	}
-	bad := []string{"", ".hidden", "..", "a/../master.key", `a\master.key`, "master.key", "x.pem", "dir/x.zip"}
-	for _, n := range bad {
-		if dumateExtAllowed(n) {
-			t.Fatalf("%q 应被拒绝", n)
-		}
-	}
-}
-
-func TestDumateSeedExtDir(t *testing.T) {
-	dir := t.TempDir()
-	builtin := t.TempDir()
-	src := filepath.Join(builtin, "seed.zip")
-	if err := os.WriteFile(src, []byte("PK-seed"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	old := dumateBuiltinDir
-	dumateBuiltinDir = builtin
-	defer func() { dumateBuiltinDir = old }()
-
-	// 空目录 → 播种
-	seedDumateExtDir(dir)
-	seeded, err := os.ReadFile(filepath.Join(dir, "seed.zip"))
-	mustNoErr(t, err)
-	if string(seeded) != "PK-seed" {
-		t.Fatalf("播种内容不对: %q", seeded)
-	}
-
-	// 已有文件 → 不覆盖
-	if err := os.WriteFile(filepath.Join(dir, "keep.zip"), []byte("PK-keep"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	seedDumateExtDir(dir)
-	keep, err := os.ReadFile(filepath.Join(dir, "keep.zip"))
-	mustNoErr(t, err)
-	if string(keep) != "PK-keep" {
-		t.Fatalf("已有文件被覆盖: %q", keep)
-	}
-}
-
-func TestDumateExtRoutesAuth(t *testing.T) {
-	app := newTestApp(t)
-	// 准备扩展目录与文件
-	dir := t.TempDir()
-	app.cfg.ExtDir = dir
-	if err := os.WriteFile(filepath.Join(dir, "dumate-extension.zip"), []byte("PK-zip"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	srv := httptest.NewServer(app)
-	defer srv.Close()
-	client := &http.Client{Timeout: 5 * time.Second}
-
-	get := func(path string) *http.Response {
-		resp, err := client.Get(srv.URL + path)
-		mustNoErr(t, err)
-		return resp
-	}
-
-	// list 与 download 鉴权一致：无 token 均 401
-	for _, path := range []string{"/dumate/extension/list", "/dumate/extension/dumate-extension.zip"} {
-		resp := get(path)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("%s 无 token 期望 401，得到 %d", path, resp.StatusCode)
-		}
-	}
-	// 带 token 下载 200 且内容正确
-	resp, err := client.Get(srv.URL + "/dumate/extension/dumate-extension.zip?token=" + app.cfg.AdminToken)
-	mustNoErr(t, err)
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != "PK-zip" {
-		t.Fatalf("带 token 下载失败: %d %q", resp.StatusCode, body)
-	}
-	// 带错的 token → 401
-	resp, err = client.Get(srv.URL + "/dumate/extension/dumate-extension.zip?token=wrong")
-	mustNoErr(t, err)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("错 token 期望 401，得到 %d", resp.StatusCode)
-	}
-	// 穿越/白名单外 → 404（鉴权通过后按文件存在性与白名单判定）
-	for _, path := range []string{"/dumate/extension/..%2fmaster.key", "/dumate/extension/master.key", "/dumate/extension/nope.zip"} {
-		resp, gerr := client.Get(srv.URL + path + "?token=" + app.cfg.AdminToken)
-		mustNoErr(t, gerr)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("%s 期望 404，得到 %d", path, resp.StatusCode)
-		}
-	}
-}
-
-// handleLoginClaim 路由级：FlowExt 的 {cookies:[...]} body 可绑定账号
+// handleLoginClaim 仍接受扩展时代的 {cookies:[...]} 体（向后兼容），也接受 {text}
 func TestDumateClaimRouteWithCookiesBody(t *testing.T) {
 	app := newTestApp(t)
-	u := &dumateUpstream{tokenOK: true, tokenExpired: "2026-11-14T00:00:00Z"}
+	u := &dumateUpstream{issued: false}
 	defer withDumateUpstream(t, u)()
 
-	srv := httptest.NewServer(app)
-	defer srv.Close()
+	_, _ = app.byKey("dumate").StartLogin(context.Background(), app) // 建立「最近一次会话」
 
-	body := fmt.Sprintf(`{"cookies":[
-		{"name":"bce-session","value":"s1"},
-		{"name":"bce-sessionid","value":"s2"},
-		{"name":"bce-login-accountid","value":"acct-rt"},
-		{"name":"bce-login-display-name","value":"%%E5%%AF%%92%%E6%%9C%%88"}]}`)
-	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/dumate/api/login/claim",
-		strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Admin-Token", app.cfg.AdminToken)
-	resp, err := http.DefaultClient.Do(req)
-	mustNoErr(t, err)
-	defer resp.Body.Close()
-	var got struct {
-		OK    bool   `json:"ok"`
-		ID    string `json:"id"`
-		Label string `json:"label"`
+	body, _ := json.Marshal(map[string]any{
+		"cookies": []map[string]string{
+			{"name": "BDUSS", "value": "b1"},
+			{"name": "bce-user-info", "value": "u1"},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/dumate/api/login/claim", strings.NewReader(string(body)))
+	req.Header.Set("X-Admin-Token", "test-token")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("claim 应 200，得到 %d: %s", rec.Code, rec.Body.String())
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
-		t.Fatalf("响应解析失败: %v", err)
+	var out struct {
+		OK bool   `json:"ok"`
+		ID string `json:"id"`
 	}
-	if !got.OK || got.ID == "" {
-		t.Fatalf("claim 应成功: %d %+v", resp.StatusCode, got)
-	}
-	if got.Label != "寒月" {
-		t.Fatalf("display-name 应解码: %q", got.Label)
-	}
-	// 落库验证（写操作复读）
-	acct, err := app.dumateGet(got.ID)
-	mustNoErr(t, err)
-	if acct == nil || acct.Ext["accountId"] != "acct-rt" {
-		t.Fatalf("账号未正确落库")
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || !out.OK || out.ID == "" {
+		t.Fatalf("claim 响应不对: %s", rec.Body.String())
 	}
 }

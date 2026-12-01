@@ -130,12 +130,11 @@ func TestDailyLogWriterCleanupByKeepDays(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	w, err := newDailyLogWriter(dir, time.UTC, 14)
+	w, err := newDailyLogWriterWithClock(dir, time.UTC, 14, func() time.Time { return day })
 	if err != nil {
 		t.Fatalf("newDailyLogWriter: %v", err)
 	}
 	defer w.Close()
-	w.clock = func() time.Time { return day }
 
 	for _, name := range []string{"checkin-2026-01-01.log", "checkin-2026-11-16.log"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {

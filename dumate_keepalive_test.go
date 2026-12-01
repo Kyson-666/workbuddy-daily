@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 /* ------------------------------------------------------------------ */
@@ -247,167 +246,36 @@ func TestRunScheduledSigninWinsOverDuMateSlot(t *testing.T) {
 /* 配置解析                                                             */
 /* ------------------------------------------------------------------ */
 
-// 7) 保活顺带换 app token（默认开启）：GET app/token/get 恰好一次，
-//    token/过期时间落盘，但状态字段（LastState 等）不写——保活成功不是签到结果。
-func TestDuMateKeepaliveRefreshesAppToken(t *testing.T) {
+// 7) 平台级 Keepalive（keepaliver 接口）：只读探活，登录态失效时写回 token_dead
+func TestDuMatePlatformKeepaliveProbe(t *testing.T) {
 	app := newTestApp(t)
-	app.cfg.DuMateKeepaliveRefreshToken = true
-	mustNoErr(t, app.dumateAppend(dumateTestAccount()))
+	acct := dumateTestAccount()
+	mustNoErr(t, app.dumateAppend(acct))
 
-	u := &dumateUpstream{issued: true, totalTimes: 1, totalPoints: 500, tokenOK: true}
-	defer withDumateUpstream(t, u)()
+	p := &keepaliveProbe{}
+	defer withProbe(t, p)()
+	if err := app.byKey("dumate").(keepaliver).Keepalive(context.Background(), app, acct); err != nil {
+		t.Fatalf("状态正常时保活应通过: %v", err)
+	}
 
-	app.runDuMateSessionKeepalive(context.Background())
-
-	if u.tokenCalls != 1 {
-		t.Fatalf("保活应恰好换一次 token，实际 %d 次", u.tokenCalls)
+	p2 := &keepaliveProbe{status: http.StatusUnauthorized}
+	defer withProbe(t, p2)()
+	if err := app.byKey("dumate").(keepaliver).Keepalive(context.Background(), app, acct); !isDumateTokenDead(err) {
+		t.Fatalf("登录失效应返回 token_dead: %v", err)
 	}
-	if u.infoCalls != 1 {
-		t.Fatalf("仍应做一次只读探活，实际 %d 次", u.infoCalls)
-	}
-	if u.claimCalls != 0 {
-		t.Fatalf("保活不得签到（POST loginBonus），实际 %d 次", u.claimCalls)
-	}
-	after, err := app.dumateGet("d1")
-	mustNoErr(t, err)
-	if after.AccessToken != "APP-TOKEN-1" {
-		t.Fatalf("token 未落盘：%q", after.AccessToken)
-	}
-	if after.AccessExp <= time.Now().Unix() || after.TokenRefreshedAt == 0 {
-		t.Fatalf("过期时间/刷新时间未落盘：exp=%d refreshed=%d", after.AccessExp, after.TokenRefreshedAt)
-	}
-	if after.LastState != "" || after.LastMsg != "" || after.LastOkDate != "" {
-		t.Fatalf("保活成功不得写状态字段：state=%q msg=%q okDate=%q",
-			after.LastState, after.LastMsg, after.LastOkDate)
-	}
-	if after.TotalSigned != 0 || after.TotalCredit != 0 {
-		t.Fatalf("保活不得改积分/次数：signed=%d credit=%v", after.TotalSigned, after.TotalCredit)
+	if acct.LastState != "token_dead" {
+		t.Fatalf("应写回 token_dead: %q", acct.LastState)
 	}
 }
 
-// 8) 换 token 即判登录态失效（401）：标 token_dead 并跳过后续只读探活（少一次无谓请求）。
-func TestDuMateKeepaliveTokenDeadSkipsBonusInfo(t *testing.T) {
-	app := newTestApp(t)
-	app.cfg.DuMateKeepaliveRefreshToken = true
-	mustNoErr(t, app.dumateAppend(dumateTestAccount()))
-
-	u := &dumateUpstream{issued: true, totalTimes: 1, totalPoints: 500, tokenOK: false}
-	defer withDumateUpstream(t, u)()
-
-	app.runDuMateSessionKeepalive(context.Background())
-
-	if u.tokenCalls != 1 {
-		t.Fatalf("应恰好换一次 token，实际 %d 次", u.tokenCalls)
-	}
-	if u.infoCalls != 0 {
-		t.Fatalf("已判 token_dead 时不应再打只读探活，实际 %d 次", u.infoCalls)
-	}
-	after, err := app.dumateGet("d1")
-	mustNoErr(t, err)
-	if after.LastState != "token_dead" || after.LastMsg == "" || after.LastRun == 0 {
-		t.Fatalf("应标 token_dead 三字段：state=%q msg=%q run=%d",
-			after.LastState, after.LastMsg, after.LastRun)
-	}
-	if after.AccessToken == "APP-TOKEN-1" {
-		t.Fatal("token 失效时不得写入新 token")
-	}
-}
-
-// 9) 换 token 失败但**不是**登录态失效（上游抽风/限流）：不冤枉账号，
-//    活性判定继续走只读 bonusInfo，状态字段保持不动。
-func TestDuMateKeepaliveTokenFailureNotDead(t *testing.T) {
-	app := newTestApp(t)
-	app.cfg.DuMateKeepaliveRefreshToken = true
-	mustNoErr(t, app.dumateAppend(dumateTestAccount()))
-
-	u := &dumateUpstream{issued: true, totalTimes: 1, totalPoints: 500, tokenStatus: http.StatusInternalServerError}
-	defer withDumateUpstream(t, u)()
-
-	app.runDuMateSessionKeepalive(context.Background())
-
-	if u.tokenCalls != 1 || u.infoCalls != 1 {
-		t.Fatalf("token 失败后仍应探活：token=%d info=%d", u.tokenCalls, u.infoCalls)
-	}
-	after, err := app.dumateGet("d1")
-	mustNoErr(t, err)
-	if after.LastState == "token_dead" {
-		t.Fatal("上游抽风不得把账号标成 token_dead")
-	}
-	if after.AccessToken != "" {
-		t.Fatalf("token 没换到就不该写：%q", after.AccessToken)
-	}
-}
-
-// 10) DUMATE_KEEPALIVE_REFRESH_TOKEN=off：回到纯只读，一次 token 请求都不发。
-func TestDuMateKeepaliveRefreshTokenOff(t *testing.T) {
-	app := newTestApp(t)
-	app.cfg.DuMateKeepaliveRefreshToken = false
-	mustNoErr(t, app.dumateAppend(dumateTestAccount()))
-
-	u := &dumateUpstream{issued: true, totalTimes: 1, totalPoints: 500, tokenOK: true}
-	defer withDumateUpstream(t, u)()
-
-	app.runDuMateSessionKeepalive(context.Background())
-
-	if u.tokenCalls != 0 {
-		t.Fatalf("关闭后不应换 token，实际 %d 次", u.tokenCalls)
-	}
-	if u.infoCalls != 1 {
-		t.Fatalf("只读探活应保持 1 次，实际 %d 次", u.infoCalls)
-	}
-}
-
-// 11) 配置默认值：不配 env = 开启（对齐 buddy-proxy 巡检机制）；显式关闭类取值一律关。
-func TestDuMateKeepaliveRefreshTokenConfig(t *testing.T) {
-	t.Setenv("DATA_DIR", t.TempDir())
-	t.Setenv("CRON_SCHEDULE", "")
-	t.Setenv("DUMATE_KEEPALIVE_SLOTS", "")
-
-	cfg, err := loadConfig()
-	mustNoErr(t, err)
-	if !cfg.DuMateKeepaliveRefreshToken {
-		t.Fatal("默认应开启换 token（与 buddy-proxy 不掉线的机制对齐）")
-	}
-	for _, off := range []string{"off", "OFF", "0", "false", "no"} {
-		t.Setenv("DUMATE_KEEPALIVE_REFRESH_TOKEN", off)
-		cfg, err := loadConfig()
-		mustNoErr(t, err)
-		if cfg.DuMateKeepaliveRefreshToken {
-			t.Fatalf("%q 应关闭换 token", off)
-		}
-	}
-	t.Setenv("DUMATE_KEEPALIVE_REFRESH_TOKEN", "1")
-	cfg, err = loadConfig()
-	mustNoErr(t, err)
-	if !cfg.DuMateKeepaliveRefreshToken {
-		t.Fatal("显式 1 应开启")
-	}
-}
-
-// 12) 保活间隔日志口径：默认 6 个点 → 约 4 小时；单点 → 24 小时；两点不均 → 取最大段。
-func TestDuMateKeepaliveIntervalHours(t *testing.T) {
-	c := func(slots ...string) *Config { return &Config{DuMateKeepaliveSlots: slots} }
-	if got := c().duMateKeepaliveIntervalHours(); got != 0 {
-		t.Fatalf("无时间点应为 0，实际 %d", got)
-	}
-	if got := c("12:00").duMateKeepaliveIntervalHours(); got != 24 {
-		t.Fatalf("单点按 24 小时，实际 %d", got)
-	}
-	if got := c("00:05", "04:05", "08:05", "12:05", "16:05", "20:05").duMateKeepaliveIntervalHours(); got != 4 {
-		t.Fatalf("默认 6 点应为 4 小时，实际 %d", got)
-	}
-	if got := c("23:50", "00:10").duMateKeepaliveIntervalHours(); got != 24 {
-		t.Fatalf("23:50+00:10 跨天最大间隔约 23h40m，取整应为 24，实际 %d", got)
-	}
-	if got := c("01:00", "07:00", "19:00").duMateKeepaliveIntervalHours(); got != 12 {
-		t.Fatalf("01/07/19 最大间隔 12 小时，实际 %d", got)
-	}
-}
+/* ------------------------------------------------------------------ */
+/* 时间点配置                                                            */
+/* ------------------------------------------------------------------ */
 
 func TestDuMateKeepaliveSlotsDefaultSixPerDay(t *testing.T) {
 	t.Setenv("DATA_DIR", t.TempDir())
 	t.Setenv("CRON_SCHEDULE", "")
-	t.Setenv("DUMATE_KEEPALIVE_SLOTS", "") // 空 → 回落默认，即「默认生效」
+	t.Setenv("DUMATE_KEEPALIVE_SLOTS", "")
 
 	cfg, err := loadConfig()
 	mustNoErr(t, err)
@@ -452,6 +320,25 @@ func TestDuMateKeepaliveSlotsRejectsBadFormat(t *testing.T) {
 
 	if _, err := loadConfig(); err == nil {
 		t.Fatal("非法 HH:MM 应当报错")
+	}
+}
+
+func TestDuMateKeepaliveIntervalHours(t *testing.T) {
+	c := func(slots ...string) *Config { return &Config{DuMateKeepaliveSlots: slots} }
+	if got := c().duMateKeepaliveIntervalHours(); got != 0 {
+		t.Fatalf("无时间点应为 0，实际 %d", got)
+	}
+	if got := c("12:00").duMateKeepaliveIntervalHours(); got != 24 {
+		t.Fatalf("单点按 24 小时，实际 %d", got)
+	}
+	if got := c("00:05", "04:05", "08:05", "12:05", "16:05", "20:05").duMateKeepaliveIntervalHours(); got != 4 {
+		t.Fatalf("默认 6 点应为 4 小时，实际 %d", got)
+	}
+	if got := c("23:50", "00:10").duMateKeepaliveIntervalHours(); got != 24 {
+		t.Fatalf("23:50+00:10 跨天最大间隔约 23h40m，取整应为 24，实际 %d", got)
+	}
+	if got := c("01:00", "07:00", "19:00").duMateKeepaliveIntervalHours(); got != 12 {
+		t.Fatalf("01/07/19 最大间隔 12 小时，实际 %d", got)
 	}
 }
 

@@ -30,11 +30,6 @@ type Config struct {
 	SigninSlots          []string // CRON_SCHEDULE 解析出的「纯签到」时间点
 	DuMateKeepaliveSlots []string // DuMate 独立会话保活时间点，空 = 关闭
 
-	// DuMateKeepaliveRefreshToken：保活时是否顺带用 cookie 换一次 app token。
-	// 默认 true —— 与 buddy-proxy 的 DuMate 渠道巡检机制对齐（那边正是靠
-	// 「token 只是缓存、过期前用 cookie 重换」做到账号不掉线）。
-	// 填 off / 0 / false / no 可关掉，回到纯只读 loginBonusInfo。
-	DuMateKeepaliveRefreshToken bool
 
 	LogRequests bool // LOG_REQUESTS=1 时打印每个请求，用于排查反代
 
@@ -43,8 +38,6 @@ type Config struct {
 	LogDir      string // 日志目录，默认 <DATA_DIR>/logs
 	LogKeepDays int    // 保留天数（含今天），默认 14；0 = 不清理
 	LogFileOff  bool   // LOG_FILE=off/0/false/no 时关闭文件日志，只写容器日志
-
-	ExtDir string // DuMate 扩展包托管目录（容器内），默认 /data/extension
 }
 
 func loadConfig() (*Config, error) {
@@ -118,9 +111,8 @@ func loadConfig() (*Config, error) {
 
 	// DuMate 独立会话保活：固定每 4 小时（每天 6 次）用 cookie 打一次
 	// GET /api/dumate/points/loginBonusInfo（只读），把 24 小时内最大间隔压到 4 小时。
-	// 同时（默认）用 cookie 换一次 app token —— 与 buddy-proxy 的巡检同构，
-	// 那是目前唯一被实测「账号不掉线」的机制；换 token 本身也是 GET、无上游写副作用。
-	// 只针对 DuMate，不给 Trae / WorkBuddy / Qoder 发任何请求。
+	// 这家的会话就是 Cookie，没有可续期的 token：保持在线 = 用带正确 csrftoken 的请求
+	// 持续使用会话 + 每天签到。只针对 DuMate，不给 Trae / WorkBuddy / Qoder 发任何请求。
 	// 默认给推荐值直接生效；显式填 off 可关闭。
 	dkRaw := envOr("DUMATE_KEEPALIVE_SLOTS", "00:05,04:05,08:05,12:05,16:05,20:05")
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("DUMATE_KEEPALIVE_SLOTS")), "off") {
@@ -136,8 +128,6 @@ func loadConfig() (*Config, error) {
 		}
 		cfg.DuMateKeepaliveSlots = append(cfg.DuMateKeepaliveSlots, p)
 	}
-
-	cfg.DuMateKeepaliveRefreshToken = !isFalsyEnv(os.Getenv("DUMATE_KEEPALIVE_REFRESH_TOKEN"))
 
 	// 定时器只认 Schedules：三类时间点并集去重；分派优先级见 runScheduled。
 	cfg.Schedules = dedupeSlots(append(cfg.Schedules, cfg.DuMateKeepaliveSlots...))
@@ -161,9 +151,6 @@ func loadConfig() (*Config, error) {
 		}
 		cfg.LogKeepDays = n
 	}
-
-	// DuMate 扩展包托管目录：镜像内置初始版本，宿主 volume 持久化，替换文件即可更新扩展
-	cfg.ExtDir = envOr("DUMATE_EXTENSION_DIR", filepath.Join(cfg.DataDir, "extension"))
 
 	// Trae 只认 http://127.0.0.1:<端口> 作为回调，换域名会直接「网络错误」。
 	cbHost := envOr("TRAE_CALLBACK_HOST", "127.0.0.1")

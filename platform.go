@@ -108,11 +108,12 @@ type LoginFlow string
 // 登录形态决定控制台渲染哪张卡片，目前只有三种：
 //   - callback：官方授权页把 code 回送到本机的 127.0.0.1（Trae），远程访问要粘贴兜底
 //   - link：打开官方页面完成授权，本服务在后台轮询结果（WorkBuddy / Qoder）
-//   - ext：浏览器扩展抓取登录态后回传（DuMate），控制台引导安装扩展
+//   - paste：控制台直接粘贴 cookie，服务端先只读验证再入库（DuMate）——
+//     这家没有可自动化的授权协议，粘贴是唯一不依赖浏览器插件的入口
 const (
 	FlowCallback LoginFlow = "callback"
 	FlowLink     LoginFlow = "link"
-	FlowExt      LoginFlow = "ext"
+	FlowPaste    LoginFlow = "paste"
 )
 
 type Metric struct {
@@ -639,9 +640,9 @@ func (a *App) handleLoginCurrent(w http.ResponseWriter, r *http.Request, p Platf
 	writeJSON(w, http.StatusOK, map[string]any{"id": a.currentLoginID(p.Key())})
 }
 
-// handleLoginClaim 登录凭据回传落点：Trae 远程粘贴回调地址、DuMate 扩展回传 cookie。
+// handleLoginClaim 登录凭据回传落点：Trae 远程粘贴回调地址、DuMate 粘贴 cookie。
 func (a *App) handleLoginClaim(w http.ResponseWriter, r *http.Request, p Platform) {
-	if p.Flow() != FlowCallback && p.Flow() != FlowExt {
+	if p.Flow() != FlowCallback && p.Flow() != FlowPaste {
 		writeErr(w, http.StatusBadRequest, p.Label()+"不需要粘贴地址，请在打开的页面里完成授权")
 		return
 	}
@@ -673,7 +674,7 @@ func (a *App) handleLoginClaim(w http.ResponseWriter, r *http.Request, p Platfor
 }
 
 // currentLoginID 取某平台最近一次未过期的登录会话 id（空串 = 没有）。
-// 目前只有 DuMate 用「最近一次会话」兜底扩展回传；Trae 的 trace 由官方回调自带。
+// 目前只有 DuMate 用「最近一次会话」兜底粘贴绑定；Trae 的 trace 由官方回调自带。
 func (a *App) currentLoginID(key string) string {
 	switch key {
 	case "dumate":

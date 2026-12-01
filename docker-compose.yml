@@ -16,19 +16,13 @@ services:
       # 北京时间，逗号分隔；留空即关闭自动签到
       CRON_SCHEDULE: ${CRON_SCHEDULE:-08:10,00:20}
       CRON_SECRET: ${CRON_SECRET:-}
-      # DuMate 扩展包托管目录（容器内），留空用默认 /data/extension
-      DUMATE_EXTENSION_DIR: ${DUMATE_EXTENSION_DIR:-}
       # DuMate 独立会话保活（默认开启）：北京时间逗号分隔，默认每天 6 次（每 4 小时）。
-      # 每次保活 = 用 cookie 换一次 app token + 只读查一次签到状态；填 off 可关闭。
+      # 每次保活 = 用 cookie 只读查一次签到状态（不签到）；填 off 可关闭。
       # 只针对 DuMate，不会给 Trae / WorkBuddy / Qoder 发请求。
       DUMATE_KEEPALIVE_SLOTS: ${DUMATE_KEEPALIVE_SLOTS:-00:05,04:05,08:05,12:05,16:05,20:05}
-      # 保活时是否顺带换 app token：默认开启；off / 0 / false / no 关掉（回到纯只读）
-      DUMATE_KEEPALIVE_REFRESH_TOKEN: ${DUMATE_KEEPALIVE_REFRESH_TOKEN:-1}
       # 日志文件：默认 /data/logs（宿主 ./data/logs），按天切割保留 14 天，docker logs 照常能用
       LOG_DIR: ${LOG_DIR:-}
       LOG_FILE: ${LOG_FILE:-}
       LOG_KEEP_DAYS: ${LOG_KEEP_DAYS:-}
     volumes:
       - ./data:/data
-      # DuMate 扩展包持久化目录：宿主维护文件，容器读取；更新扩展替换文件即可，无需重建镜像
-      - ./dumate-extension:/data/extension

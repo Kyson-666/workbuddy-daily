@@ -44,6 +44,12 @@ type dailyLogWriter struct {
 
 // newDailyLogWriter 建目录并立即打开当天的日志文件（追加模式，重启不清空）。
 func newDailyLogWriter(dir string, loc *time.Location, keepDays int) (*dailyLogWriter, error) {
+	return newDailyLogWriterWithClock(dir, loc, keepDays, time.Now)
+}
+
+// newDailyLogWriterWithClock 同上，但时钟可注入：清理/切割测试必须用固定日期，
+// 否则用例会随「今天」漂移（曾因跨天导致断言失败）。
+func newDailyLogWriterWithClock(dir string, loc *time.Location, keepDays int, clock func() time.Time) (*dailyLogWriter, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("日志目录为空")
 	}
@@ -56,7 +62,10 @@ func newDailyLogWriter(dir string, loc *time.Location, keepDays int) (*dailyLogW
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("创建日志目录失败: %w", err)
 	}
-	w := &dailyLogWriter{dir: dir, loc: loc, keepDays: keepDays, clock: time.Now}
+	if clock == nil {
+		clock = time.Now
+	}
+	w := &dailyLogWriter{dir: dir, loc: loc, keepDays: keepDays, clock: clock}
 	now := w.clock().In(loc)
 	if err := w.rotateLocked(now); err != nil {
 		return nil, err
