@@ -1,0 +1,153 @@
+# 更新日志
+
+完整版本历史；README 只保留最近三个版本。
+
+### v1.0.8（2026-12-01）
+
+**移除浏览器插件，DuMate 改为粘贴 Cookie 登录；按 SigninHub 实测口径修正请求头与保活方式。**
+
+- **删除全部插件能力**：`extension/`、`dumate-extension/`、打包脚本、`/dumate/extension/*`
+  静态托管路由、`DUMATE_EXTENSION_DIR`、镜像内置扩展包与宿主目录播种逻辑全部移除——
+  **启动不再安装或播种任何插件**，compose 里也不用再挂 `dumate-extension` 卷。
+- **DuMate 登录改为控制台粘贴 Cookie**（新登录形态 `paste`）：`console.bce.baidu.com`
+  登录后复制整行 Cookie（或 cURL / cookie JSON），服务端先**只读验证签到状态**再入库；
+  `bce-user-info` 相同的账号重复粘贴只更新 Cookie，不重复建号。
+- **补齐请求头（关键修复）**：按 SigninHub 的实测口径补上 `csrftoken`（= `bce-user-info`
+  去外层引号）、`X-Requested-With: XMLHttpRequest`，并把 `Origin/Referer` 固定为控制台域名。
+  缺 `csrftoken` 会被网关打回登录页，这是此前「莫名掉线」的常见原因之一。
+- **删除 app token 换取链路**（`/api/dumate/app/token/get` 与 `DUMATE_KEEPALIVE_REFRESH_TOKEN`）：
+  这家的会话就是 Cookie，token 与签到无关，换 token 只会多一条会失败的链路。
+- **保活口径改为「持续使用会话」**：仍默认每 4 小时只读 `loginBonusInfo`；失效判定按响应结构
+  （`200+HTML`、`200 非 JSON`、`message.redirect`、`401/403`），`5xx` 只记日志、不再冤枉账号。
+- **签到前置判定**：`hasIssued=true` 直接判「已签」且**不发写请求**；未签才 POST，随后复读确认。
+- **迁移说明**：已有账号保存的 Cookie 已含 `BDUSS` / `bce-user-info`，**无需重新登录**；
+  compose 里的 `DUMATE_EXTENSION_DIR` 与宿主扩展目录可直接删除。
+
+### v1.0.7（2026-11-30）
+
+**新增日志文件持久化：容器日志之外双写一份到数据目录，按天切割。**
+
+- **日志文件持久化**：所有日志在写 `docker logs` 的同时，追加写入
+  `<DATA_DIR>/logs/checkin-YYYY-MM-DD.log`（compose 场景即宿主 `./data/logs/`），
+  **容器重建、镜像升级都不丢**——排查 DuMate 登录/掉线不再只靠会过期的容器日志。
+  按 `TZ`（默认 Asia/Shanghai）的日期切割，重启追加不清空，跨天自动关旧开新；
+  默认保留 14 天（含今天），跨天自动清理更早的文件。三个开关：`LOG_DIR`
+  （默认 `<DATA_DIR>/logs`）、`LOG_KEEP_DAYS`（默认 14，`0` = 不清理）、
+  `LOG_FILE`（`off`/`0`/`false`/`no` 关闭文件日志）。写文件失败**只降级为「仅容器日志」
+  并在启动日志提示**，不影响签到功能。新增 `logging_test.go` 9 项。
+
+### v1.0.6（2026-11-17）
+
+**修复 DuMate 二次校验被提前关闭、登录失败无回调、账号仍会掉线三个问题。**
+
+- **二次校验不再被提前关闭（扩展）**：登录判据从「只看 cookie 签名」升级为
+  **URL + 身份签名双判据**（`isLoginLandingUrl` + `loginCompletionFrom`，判据本体在 `identity.js`，
+  与契约测试共享）。账号密码通过后 BDUSS/PTOKEN 就会写入并稳定，旧判据会在二次校验
+  （短信/滑块）完成前判定「登录完成」→ 强行打开 console 页把用户带离校验页 → 回传失败 →
+  连登录页一起关掉。现在只有标签页**离开登录域**（redirect 落到 console.bce.baidu.com）
+  且签名稳定才算完成；稳定窗口同步从 2s 提到 6s。
+- **失败不再毁尸**：回传/握手失败时只回收 console 辅助页、**保留登录页**，提示用户在原页面
+  完成登录后重试（旧代码会把登录标签页一起关掉）。
+- **登录失败有回调了**：扩展回传时先取控制台的登录会话 id（`GET /dumate/api/login/current`），
+  随 `/login/claim` 一并提交。控制台的「添加账号」轮询从此能立刻看到「登录失败：<原因>」，
+  不再干等 30 分钟后只显示「会话已过期」。旧版扩展不带 id 时由服务端用「最近一次会话」兜底。
+- **保活升级为「换 token + 只读探活」**：DuMate 账号仍会掉线的根因是对照 buddy-proxy 发现的——
+  那边把 app token 当**缓存**，请求前检查、临期就用 cookie 重换（另有 5 分钟巡检），
+  「持续用 cookie 换 token」本身就是保活。本次在每个保活点增加一次
+  `GET /api/dumate/app/token/get`（GET、上游无写操作）。开关 `DUMATE_KEEPALIVE_REFRESH_TOKEN`，
+  默认开；填 `off` 回到纯只读。token 接口抽风（非 401/403）不会把账号冤枉成「登录失效」，
+  活性仍以只读探活为准。
+- 扩展 `manifest.json` 版本 1.0.5（判据与流程变更），**升级时请删掉宿主
+  `/data/extension/dumate-extension.zip` 再重启容器**，否则拿到的是旧扩展包。
+- 契约测试扩到 81 项，新增 **VM 沙箱冒烟**（模拟 classic service worker 顶层求值），
+  堵上「只测 Node 分支、漏测 worker 分支」的盲区。
+
+### v1.0.5（2026-11-17）
+
+**修复 DuMate 绑定时的误导报错；手动粘贴更宽容。**
+
+- **根因**：无有效 cookie 时，`console.bce.baidu.com/api/dumate/**` 返回 **302** 跳转到
+  `login.bce.baidu.com`；Go 的 http 客户端默认跟随跳转，最终拿到 **200 + 登录页 HTML**。
+  原判定只查 `status != 200 || code != 0` —— 状态是 200、响应里又没有 `code` 字段（被当成 0），
+  两个条件都不成立，于是落到「token 响应缺少 token 字段」，把排查方向完全带偏。
+- **修复**：新增「被重定向到登录页 / 返回非 JSON」的识别，在 **token 换取、签到状态查询、签到提交**
+  三处上游调用统一归一为「登录态失效」——控制台显示「登录态失效」，绑定时提示
+  「登录态已失效，请重新登录（上游把请求重定向到了百度登录页）」。
+- **绑定前本地自检**：缺 `bce-session` / `bce-sessionid` 时直接点名缺哪条，并列出实际解析到的
+  cookie 名，且不再发无意义的上游请求。
+- **粘贴容错**：支持整行 `Cookie:` 前缀、以及 DevTools 的「Copy as cURL」整段（`-H` 与 `-b` 两种形态）。
+- 上游返回 200 但不给 token 时，错误信息会带上游原文，便于定位。
+- 扩展包未变（`manifest` 仍 1.0.4），**本次升级无需删宿主旧 zip**。
+
+### v1.0.4（2026-11-16）
+
+**新增 DuMate 独立会话保活；扩展登录判据抽为共享实现。**
+
+- **DuMate 会话保活（默认开启）**：固定每 4 小时（每天 6 次）用 cookie **只读**打一次
+  `GET /api/dumate/points/loginBonusInfo`，把 24 小时内的最大间隔压到 4 小时。
+  只读、幂等、无副作用：不发 `POST /loginBonus`（不签到），不写积分 / cookie / 签到日期；
+  唯一的写操作是 cookie 失效（上游 401/403）时把账号标成「登录失效」。
+  **只针对 DuMate**，不会给 Trae / WorkBuddy / Qoder 发任何请求（避免把它们带进限流）。
+  开关 `DUMATE_KEEPALIVE_SLOTS`，默认 `00:05,04:05,08:05,12:05,16:05,20:05`，`off` 可关。
+- 定时任务分派改为三类（令牌保活 > 签到 > DuMate 保活），配置层新增 `SigninSlots` 与并集去重。
+- **扩展登录判据抽到 `identity.js`**：`background.js` 改为 `importScripts` + 纯状态机
+  `createLoginDetector`，MV3 classic worker 与 Node 共用同一份判据；契约测试由 9 项扩到 32 项并接入 CI。
+- 扩展 `manifest.json` 版本 1.0.4。
+
+> 升级提醒：镜像内置的扩展包只在扩展目录为空时播种一次。已在用的实例，
+> 需先删掉宿主 `/data/extension/dumate-extension.zip` 再重启容器，才会拿到新包。
+>
+> 注意：`DUMATE_KEEPALIVE_SLOTS` 默认开启后，`CRON_SCHEDULE=off` 不再等于关闭调度器，
+> 需同时设 `DUMATE_KEEPALIVE_SLOTS=off` 才会全关。
+
+### v1.0.3（2026-11-13）
+
+**修复「登录第二个账号时，百度页面刚打开就被关掉」。**
+
+- 根因：原判据 `hasLoginTrace()` 只判断「浏览器里有没有百度登录痕迹」。已登录账号 A 时再添加账号 B，
+  第一轮轮询立刻命中 A 的残留 cookie → 直接进握手并关掉标签页，回传的还是 A。
+- 修复：改为**身份签名基线比对**。启动时先记录 `bce-session` / `BDUSS` / `bce-login-accountid` 等
+  身份类 cookie 的签名，只有签名相对基线**发生变化且连续两次采样一致**（`STABLE_MS=2s`）才算本次登录完成。
+- 超时提示补充了「该账号已在此浏览器登录过」的可操作指引（先退出或换无痕窗口）。
+- 新增 `testdata/extension-identity-signature.test.js` 契约测试（9 项），并接入 CI；
+  若判据被改回「有痕迹即可」，CI 直接失败。
+- 扩展 `manifest.json` 版本 1.0.3。
+
+> 升级提醒：镜像内置的扩展包只在扩展目录为空时播种一次。已在用的实例，
+> 需先删掉宿主 `/data/extension/dumate-extension.zip` 再重启容器，才会拿到新包。
+
+### v1.0.2（2026-11-13）
+
+**修复浏览器扩展在真实浏览器中无法启动登录的问题。**
+
+- 修复 `chrome.permissions.request` 报 `This function must be called during a user gesture`：
+  MV3 的动态权限申请必须在用户手势内发起，原实现在 service worker 里调用（跨进程后手势失效）。
+  改为在扩展弹窗的点击处理器里直接申请，service worker 只做 `permissions.contains` 检查。
+- 修复匹配模式带端口导致 `Invalid value`：Chrome 的 match pattern 不支持端口，
+  原实现把 `https://host:60005` 直接拼成 `...:60005/*`。现按 `scheme://hostname/*` 生成，
+  host 权限本身覆盖该主机全部端口，反代端口不再是障碍。
+- 扩展 `manifest.json` 版本升到 1.0.2。
+
+> 升级提醒：镜像内置的扩展包只在扩展目录为空时播种一次。已在用 v1.0.1 的实例，
+> 需先删掉宿主 `/data/extension/dumate-extension.zip` 再重启容器，才会拿到新包。
+
+### v1.0.1（2026-11-13）
+
+**新增第四个平台 DuMate（百度搭子）。**
+
+- 签到接口实测确认：`POST console.bce.baidu.com/api/dumate/points/loginBonus`（Cookie 认证），
+  状态查 `loginBonusInfo`；每日 +500 积分，`hasIssued==true` 时**不发 POST**，签到后回查复读验证。
+- 登录走**浏览器扩展**：用户只登录，扩展读 httpOnly cookie、后台完成 CAS 会话握手、回传本服务；
+  服务端用 cookie 换 app token 加密入库。扩展包由服务自身托管在 `/dumate/extension/`，
+  任何机器打开控制台都能下载安装。
+- 多账号天然支持：每账号独立 cookie，重复登录同一账号只更新不重复建号。
+- 部署新增 `DUMATE_EXTENSION_DIR` 与 `./dumate-extension:/data/extension` 卷，
+  扩展包持久化到宿主目录，换扩展不需重建镜像。
+- 新增 `version.go` 作为版本号单一来源，启动日志打印版本。
+- 发布流程改为**只在版本 tag 上构建镜像**，只推 `vX.Y.Z` + `latest` 两个 tag（不再推 sha tag）。
+
+### v1.0.0（2026-11-13）
+
+首个带版本号的基线：平台注册表驱动架构，内置 Trae / WorkBuddy / Qoder 三个平台。
+
+---
