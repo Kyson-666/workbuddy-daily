@@ -894,6 +894,80 @@ func TestGrowthBuddyOpenCount(t *testing.T) {
 	}
 }
 
+// 线上缺陷回归：上游的 location_id / record_id 是数字，
+// 早期实现用 asString 强转，序列化成 "42" 后被服务端按类型校验拒绝（400 invalid request）。
+func TestGrowthDepartSendsNumericLocationID(t *testing.T) {
+	app := growthTestApp(t)
+	acct := growthTestAccount()
+	m := newGrowthMock(t)
+	growthBaseRoutes(m)
+	m.on("GET", "/v2/activity/growth/buddy/travel/status", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"state": "idle"})
+	})
+	m.on("GET", "/v2/activity/growth/buddy/quota", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"affordable": 0})
+	})
+	m.on("GET", "/v2/activity/growth/buddy/travel/config", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"locations": []any{map[string]any{"id": 42, "name": "杭州"}}})
+	})
+	m.on("POST", "/v2/activity/growth/buddy/travel/depart", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"location": map[string]any{"name": "杭州"}, "duration_hours": 4})
+	})
+
+	app.runWBGrowth(context.Background(), acct, "WAT")
+	call, ok := m.last("POST", "/v2/activity/growth/buddy/travel/depart")
+	if !ok {
+		t.Fatal("depart 未调用")
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(call.Body), &payload); err != nil {
+		t.Fatalf("请求体解析失败: %v（%s）", err, call.Body)
+	}
+	num, isNum := payload["location_id"].(float64)
+	if !isNum {
+		t.Fatalf("location_id 应为数字，实际 %T（%s）", payload["location_id"], call.Body)
+	}
+	if num != 42 {
+		t.Fatalf("location_id 应为 42，实际 %v", num)
+	}
+}
+
+func TestGrowthClaimSendsNumericRecordID(t *testing.T) {
+	app := growthTestApp(t)
+	acct := growthTestAccount()
+	m := newGrowthMock(t)
+	growthBaseRoutes(m)
+	m.on("GET", "/v2/activity/growth/buddy/travel/status", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"state": "arrived", "record_id": 88})
+	})
+	m.on("POST", "/v2/activity/growth/buddy/travel/claim", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"reward_credit": 30})
+	})
+	m.on("GET", "/v2/activity/growth/buddy/quota", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"affordable": 0})
+	})
+	m.on("GET", "/v2/activity/growth/buddy/travel/config", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"locations": []any{map[string]any{"id": 42}}})
+	})
+	m.on("POST", "/v2/activity/growth/buddy/travel/depart", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"location": map[string]any{"name": "杭州"}, "duration_hours": 4})
+	})
+
+	app.runWBGrowth(context.Background(), acct, "WAT")
+	call, ok := m.last("POST", "/v2/activity/growth/buddy/travel/claim")
+	if !ok {
+		t.Fatal("claim 未调用")
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(call.Body), &payload); err != nil {
+		t.Fatalf("请求体解析失败: %v", err)
+	}
+	num, isNum := payload["record_id"].(float64)
+	if !isNum || num != 88 {
+		t.Fatalf("record_id 应为数字 88，实际 %T %v（%s）", payload["record_id"], payload["record_id"], call.Body)
+	}
+}
+
 func TestGrowthDepartNoBuddyIsNotFailure(t *testing.T) {
 	app := growthTestApp(t)
 	acct := growthTestAccount()

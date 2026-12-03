@@ -450,6 +450,17 @@ git fetch upstream && git diff upstream/main -- upstream/worker.js
 
 版本号与 git tag 同名，同一条命令可核对：`docker run --rm ghcr.io/kyson-666/workbuddy-daily:v1.0.1` 的启动日志首行会打印 `版本 v1.0.1`。
 
+### v1.0.10（2026-12-03）
+
+**修复成长中心「派 Buddy 失败：HTTP 400 invalid request」。**
+
+- **根因**：上游 `location_id` / `record_id` 是数字，v1.0.9 把标识符统一转成了字符串，
+  序列化为 `"location_id":"123"` 后被服务端按类型校验拒绝（`400 invalid request`）。
+- **修复**：按原始 JSON 类型透传——数字仍是数字，字符串仍是字符串。
+  影响范围：v1.0.9 上「领旅行礼物」与「派 Buddy」都可能失败，其余成长中心功能不受影响。
+- **可观测**：派出前日志会打印 `[growth] 派 Buddy：location_id=<值>（<类型>）`，
+  便于确认上游返回的是数字还是字符串。
+
 ### v1.0.9（2026-12-03）
 
 **新增 WorkBuddy 成长中心自动领取（默认关闭）；修复调度阻塞、并发读改写与一批健壮性问题。**

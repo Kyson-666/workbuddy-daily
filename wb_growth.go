@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -168,6 +169,32 @@ func growthFloat(v any) (float64, bool) {
 		return 0, false
 	}
 	return asFloat(v)
+}
+
+// growthIDValue 保留上游标识符的原始 JSON 类型。
+// 上游对 location_id / record_id 不做字符串化：它们是数字时必须原样传数字，
+// 强制转成字符串会序列化为 "123"，服务端按类型校验直接返回 400 invalid request。
+func growthIDValue(v any) (any, bool) {
+	switch x := v.(type) {
+	case nil:
+		return nil, false
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return nil, false
+		}
+		return s, true
+	case json.Number:
+		if strings.TrimSpace(x.String()) == "" {
+			return nil, false
+		}
+		return x, true
+	default:
+		if f, ok := asFloat(v); ok {
+			return f, true
+		}
+		return nil, false
+	}
 }
 
 // truthy 兼容 bool 与 0/1 两种布尔表达。
@@ -496,7 +523,11 @@ func (g *growthRun) stepTravel(ctx context.Context) {
 	}
 
 	if state == "arrived" {
-		recordID := asString(growthDig(res, "record_id"))
+		recordID, ok := growthIDValue(growthDig(res, "record_id"))
+		if !ok {
+			g.note("领旅行礼物跳过：缺少 record_id")
+			return
+		}
 		cr := g.post(ctx, "/v2/activity/growth/buddy/travel/claim", map[string]any{"record_id": recordID}, false)
 		if g.abortIfAuth(cr) {
 			return
@@ -1276,10 +1307,11 @@ func (g *growthRun) stepDepart(ctx context.Context) {
 	if first == nil {
 		return
 	}
-	locationID := asString(jget(first, "id"))
-	if locationID == "" {
+	locationID, ok := growthIDValue(jget(first, "id"))
+	if !ok {
 		return
 	}
+	logf("[growth] 派 Buddy：location_id=%v（%T）", locationID, locationID)
 	cr := g.post(ctx, "/v2/activity/growth/buddy/travel/depart", map[string]any{"location_id": locationID}, false)
 	if cr.Code == http.StatusForbidden && strings.EqualFold(strings.TrimSpace(cr.msg()), "no active buddy") {
 		g.note("派 Buddy 跳过：尚未领养 Buddy")
