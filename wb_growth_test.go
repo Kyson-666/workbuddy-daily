@@ -968,6 +968,96 @@ func TestGrowthClaimSendsNumericRecordID(t *testing.T) {
 	}
 }
 
+// 线上缺陷回归：上游 duration_hours 返回 0（占位），Python 的 `or` 会继续 fallback，
+// 早期 Go 实现把 "0" 当有效值，界面显示「0 小时后回」。
+func TestGrowthDurationText(t *testing.T) {
+	cases := []struct {
+		name string
+		vals []any
+		want string
+	}{
+		{"顶层0回退到地点", []any{json.Number("0"), json.Number("4")}, "4"},
+		{"全部为0", []any{json.Number("0"), json.Number("0")}, "?"},
+		{"字符串时长", []any{"6"}, "6"},
+		{"空值跳过", []any{nil, ""}, "?"},
+		{"小数", []any{json.Number("2.5")}, "2.5"},
+	}
+	for _, c := range cases {
+		if got := growthDurationText(c.vals...); got != c.want {
+			t.Fatalf("%s: 期望 %q，实际 %q", c.name, c.want, got)
+		}
+	}
+}
+
+func TestGrowthEtaHours(t *testing.T) {
+	if got := growthEtaHours(float64(1700000000+14400), float64(1700000000)); got == nil || got.(float64) != 4 {
+		t.Fatalf("秒级时间戳应算出 4 小时，实际 %v", got)
+	}
+	if got := growthEtaHours(float64(1700000000000+14400000), float64(1700000000000)); got == nil || got.(float64) != 4 {
+		t.Fatalf("毫秒级时间戳应算出 4 小时，实际 %v", got)
+	}
+	if got := growthEtaHours(nil, nil); got != nil {
+		t.Fatalf("缺字段应返回 nil，实际 %v", got)
+	}
+}
+
+func TestGrowthDepartDurationFallback(t *testing.T) {
+	app := growthTestApp(t)
+	acct := growthTestAccount()
+	m := newGrowthMock(t)
+	growthBaseRoutes(m)
+	m.on("GET", "/v2/activity/growth/buddy/travel/status", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"state": "idle"})
+	})
+	m.on("GET", "/v2/activity/growth/buddy/quota", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"affordable": 0})
+	})
+	m.on("GET", "/v2/activity/growth/buddy/travel/config", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"locations": []any{map[string]any{"id": 5, "name": "异人之下"}}})
+	})
+	m.on("POST", "/v2/activity/growth/buddy/travel/depart", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{
+			"duration_hours": 0, // 上游占位值，应被跳过
+			"location":       map[string]any{"name": "异人之下", "duration_hours": 3},
+		})
+	})
+
+	res := app.runWBGrowth(context.Background(), acct, "WAT")
+	if !strings.Contains(res.Msg, "3 小时后回") {
+		t.Fatalf("应回退到地点时长 3 小时，实际: %s", res.Msg)
+	}
+	if strings.Contains(res.Msg, "0 小时后回") {
+		t.Fatalf("不应显示 0 小时后回: %s", res.Msg)
+	}
+}
+
+func TestGrowthDepartNoDurationOmitsSuffix(t *testing.T) {
+	app := growthTestApp(t)
+	acct := growthTestAccount()
+	m := newGrowthMock(t)
+	growthBaseRoutes(m)
+	m.on("GET", "/v2/activity/growth/buddy/travel/status", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"state": "idle"})
+	})
+	m.on("GET", "/v2/activity/growth/buddy/quota", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"affordable": 0})
+	})
+	m.on("GET", "/v2/activity/growth/buddy/travel/config", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"locations": []any{map[string]any{"id": 5}}})
+	})
+	m.on("POST", "/v2/activity/growth/buddy/travel/depart", func(w http.ResponseWriter, _ *http.Request, _ string) {
+		growthJSON(w, map[string]any{"location": map[string]any{"name": "异人之下"}})
+	})
+
+	res := app.runWBGrowth(context.Background(), acct, "WAT")
+	if !strings.Contains(res.Msg, "派 Buddy 去异人之下") {
+		t.Fatalf("应显示目的地: %s", res.Msg)
+	}
+	if strings.Contains(res.Msg, "小时后回") {
+		t.Fatalf("缺时长时不应拼接小时数: %s", res.Msg)
+	}
+}
+
 func TestGrowthDepartNoBuddyIsNotFailure(t *testing.T) {
 	app := growthTestApp(t)
 	acct := growthTestAccount()

@@ -197,6 +197,62 @@ func growthIDValue(v any) (any, bool) {
 	}
 }
 
+// growthDurationText 对齐上游 Python 的 `a or b or "?"` 语义：
+// 上游 duration_hours 可能返回 0（占位），Python 里 0 是 falsy、会继续取下一个；
+// 这里若把 "0" 当有效值，界面就会显示「0 小时后回」。空串与 0 一律视为没有值。
+func growthDurationText(vals ...any) string {
+	for _, v := range vals {
+		if v == nil {
+			continue
+		}
+		if f, ok := asFloat(v); ok {
+			if f > 0 {
+				return fmtNum(round2(f))
+			}
+			continue
+		}
+		s := strings.TrimSpace(asString(v))
+		if s == "" {
+			continue
+		}
+		if f, ok := asFloat(s); ok && f <= 0 {
+			continue
+		}
+		return s
+	}
+	return "?"
+}
+
+// growthEtaHours 用服务端时间戳兜底估算行程小时数（arrive_at - server_now）。
+func growthEtaHours(arriveAt, serverNow any) any {
+	a, ok1 := asFloat(arriveAt)
+	b, ok2 := asFloat(serverNow)
+	if !ok1 || !ok2 || a <= b {
+		return nil
+	}
+	d := a - b
+	// 按时间戳本身的量级判断单位：毫秒级 ≈1e12，秒级 ≈1e9。
+	// 不能用差值判断——4 小时的毫秒差只有 1.44e7，会被误当成秒。
+	if a > 1e11 {
+		d /= 1000
+	}
+	h := round2(d / 3600)
+	if h <= 0 {
+		return nil
+	}
+	return h
+}
+
+// growthKeys 返回有序键名，仅用于诊断日志（不含字段值）。
+func growthKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // truthy 兼容 bool 与 0/1 两种布尔表达。
 func truthy(v any) bool {
 	if b, ok := v.(bool); ok {
@@ -1323,8 +1379,21 @@ func (g *growthRun) stepDepart(ctx context.Context) {
 	if cr.ok() {
 		loc := asMap(growthDig(cr, "location"))
 		name := firstNonEmpty(asString(jget(loc, "name")), "目的地")
-		dur := firstNonEmpty(asString(growthDig(cr, "duration_hours")), asString(jget(loc, "duration_hours")), "?")
-		g.note("派 Buddy 去%s（%s 小时后回）", name, dur)
+		dur := growthDurationText(
+			growthDig(cr, "duration_hours"),
+			jget(loc, "duration_hours"),
+			growthDig(cr, "duration"),
+			jget(loc, "duration"),
+			growthEtaHours(growthDig(cr, "arrive_at"), growthDig(cr, "server_now")),
+		)
+		if dur == "?" {
+			// 结构变了时留下键名，便于下一版按真实字段修正（不含任何敏感值）。
+			logf("[growth] 派 Buddy 响应未含时长：data keys=%v，location keys=%v",
+				growthKeys(growthData(cr)), growthKeys(loc))
+			g.note("派 Buddy 去%s", name)
+		} else {
+			g.note("派 Buddy 去%s（%s 小时后回）", name, dur)
+		}
 		g.ok++
 		return
 	}

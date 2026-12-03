@@ -450,6 +450,18 @@ git fetch upstream && git diff upstream/main -- upstream/worker.js
 
 版本号与 git tag 同名，同一条命令可核对：`docker run --rm ghcr.io/kyson-666/workbuddy-daily:v1.0.1` 的启动日志首行会打印 `版本 v1.0.1`。
 
+### v1.1.1（2026-12-03）
+
+**修复成长中心「派 Buddy 去X（0 小时后回）」的时长显示。**
+
+- **根因**：上游 `duration_hours` 顶层返回 0（占位值）。上游 Python 的 `or` 把 0 当 falsy，
+  会继续 fallback 到 `location.duration_hours`；Go 侧用 `firstNonEmpty` 把 `"0"` 当成了有效值。
+- **修复**：0 与空串一律视为「没有值」，依次尝试顶层、地点对象、`duration` 字段，
+  最后用 `arrive_at - server_now` 估算；仍取不到时省略时长。
+- **可观测**：取不到时长时会打印 `[growth] 派 Buddy 响应未含时长：data keys=[…]，location keys=[…]`，
+  便于按真实结构继续适配（只打键名，不含字段值）。
+- 顺带修正毫秒时间戳判定：按时间戳量级（而非差值）判断单位，避免 4 小时被算成 4000 小时。
+
 ### v1.0.10（2026-12-03）
 
 **修复成长中心「派 Buddy 失败：HTTP 400 invalid request」。**
