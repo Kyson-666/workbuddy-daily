@@ -38,6 +38,12 @@ type Config struct {
 	LogDir      string // 日志目录，默认 <DATA_DIR>/logs
 	LogKeepDays int    // 保留天数（含今天），默认 14；0 = 不清理
 	LogFileOff  bool   // LOG_FILE=off/0/false/no 时关闭文件日志，只写容器日志
+
+	// WorkBuddy 成长中心（默认关闭）：开启后在签到流程末尾执行，
+	// 复用同一次 token/refresh 的 accessToken，不新增令牌刷新次数。
+	GrowthEnabled   bool // WB_GROWTH_ENABLED=on/1/true/yes
+	GrowthMakeup    bool // WB_GROWTH_MAKEUP：补登卡，默认关闭（写操作最复杂）
+	GrowthBudgetSec int  // WB_GROWTH_BUDGET_SECONDS，默认 120，范围 30–600
 }
 
 func loadConfig() (*Config, error) {
@@ -152,6 +158,19 @@ func loadConfig() (*Config, error) {
 		cfg.LogKeepDays = n
 	}
 
+	// WorkBuddy 成长中心：默认关闭；显式 on/1/true/yes 才启用。
+	// 刻意不用 isFalsyEnv（那样空值会默认开启），避免升级后被动多打请求。
+	cfg.GrowthEnabled = isTruthyEnv(os.Getenv("WB_GROWTH_ENABLED"))
+	cfg.GrowthMakeup = isTruthyEnv(os.Getenv("WB_GROWTH_MAKEUP"))
+	cfg.GrowthBudgetSec = wbGrowthDefaultBudget
+	if raw := strings.TrimSpace(os.Getenv("WB_GROWTH_BUDGET_SECONDS")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 30 || n > 600 {
+			return nil, fmt.Errorf("WB_GROWTH_BUDGET_SECONDS 需要在 30–600 之间，当前 %q", raw)
+		}
+		cfg.GrowthBudgetSec = n
+	}
+
 	// Trae 只认 http://127.0.0.1:<端口> 作为回调，换域名会直接「网络错误」。
 	cbHost := envOr("TRAE_CALLBACK_HOST", "127.0.0.1")
 	cbPort := envOr("TRAE_CALLBACK_PORT", cfg.CallbackPort)
@@ -185,6 +204,15 @@ func envOr(key, def string) string {
 func isFalsyEnv(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "off", "0", "false", "no":
+		return true
+	}
+	return false
+}
+
+// isTruthyEnv 判定「显式开启」类取值：空串返回 false（未配置 = 保持默认关闭）。
+func isTruthyEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "on", "yes":
 		return true
 	}
 	return false

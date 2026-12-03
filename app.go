@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,7 +21,39 @@ type App struct {
 	kv    *KV
 	regs  []*platformEntry
 	store map[string]*platStore
+
+	// runGate 全局运行互斥：定时任务与手动触发共用，防止同一账号被并发
+	// 「读→刷新轮换令牌→写回」导致令牌链断裂。零值可用（sync.Once 懒初始化）。
+	runOnce sync.Once
+	runGate chan struct{}
 }
+
+func (a *App) gate() chan struct{} {
+	a.runOnce.Do(func() { a.runGate = make(chan struct{}, 1) })
+	return a.runGate
+}
+
+// tryRun 手动触发用：拿不到锁立即返回 false（调用方回 409）。
+func (a *App) tryRun() bool {
+	select {
+	case a.gate() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitRun 定时任务用：阻塞等待（受 ctx 约束），保证签到槽不会因保活占用而被跳过。
+func (a *App) waitRun(ctx context.Context) bool {
+	select {
+	case a.gate() <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (a *App) doneRun() { <-a.gate() }
 
 // NewApp 里注册平台，顺序就是控制台菜单顺序。
 // 加一个新签到平台 = 加一个实现了 Platform 的文件 + 这里一行 registerPlatform。
@@ -93,9 +128,31 @@ func withRequestLog(on bool, h http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		h.ServeHTTP(rec, r)
 		logf("http %s %s -> %d %dms ua=%q",
-			r.Method, r.URL.RequestURI(), rec.status, time.Since(started).Milliseconds(),
+			r.Method, redactRequestURI(r.URL.RequestURI()), rec.status, time.Since(started).Milliseconds(),
 			truncate(r.UserAgent(), 48))
 	})
+}
+
+// redactRequestURI 访问日志脱敏：token/key 允许走 URL query（兼容旧用法），
+// 但绝不能把管理密码/cron 口令明文写进日志文件。
+func redactRequestURI(raw string) string {
+	u, err := url.ParseRequestURI(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	changed := false
+	for _, k := range []string{"token", "key"} {
+		if q.Get(k) != "" {
+			q.Set(k, "***")
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 /* ---------------- 鉴权 ---------------- */

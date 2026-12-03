@@ -141,7 +141,10 @@ func (w *dailyLogWriter) cleanupLocked(now time.Time) {
 	if err != nil {
 		return
 	}
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, w.loc)
+	// 文件名里的日期是「日历日」，parseLogFileDay 按 UTC 解析；
+	// 这里也用 UTC 构造 cutoff，避免非 UTC 时区（如 UTC-5）下保留窗口差一天。
+	// now 已换算到 w.loc，Year/Month/Day 取的就是本地日历日。
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	cutoff := today.AddDate(0, 0, -(w.keepDays - 1))
 	for _, e := range entries {
 		if e.IsDir() {

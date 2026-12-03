@@ -100,6 +100,13 @@ func main() {
 		logf("  DuMate 保活 %v（只读 loginBonusInfo，间隔约 %d 小时）",
 			cfg.DuMateKeepaliveSlots, cfg.duMateKeepaliveIntervalHours())
 	}
+	if cfg.GrowthEnabled {
+		makeup := "off"
+		if cfg.GrowthMakeup {
+			makeup = "on"
+		}
+		logf("  成长中心   已开启（签到后执行，复用同次令牌，预算 %ds；补登 %s）", cfg.GrowthBudgetSec, makeup)
+	}
 	if cfg.LogRequests {
 		logf("  访问日志   已开启（LOG_REQUESTS=1）")
 	}

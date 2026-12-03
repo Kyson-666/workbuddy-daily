@@ -53,7 +53,16 @@ func (kv *KV) Get(key string) (string, bool) {
 		return "", false
 	}
 	if e.E > 0 && time.Now().UnixMilli() > e.E {
-		_ = os.Remove(p)
+		// 过期删除必须持写锁并重读校验：并发的 Put 可能刚把这条记录续期，
+		// 不加锁直接 Remove 会把新记录误删。
+		kv.mu.Lock()
+		if b2, err2 := os.ReadFile(p); err2 == nil {
+			var e2 kvEntry
+			if json.Unmarshal(b2, &e2) == nil && e2.E > 0 && time.Now().UnixMilli() > e2.E {
+				_ = os.Remove(p)
+			}
+		}
+		kv.mu.Unlock()
 		return "", false
 	}
 	return e.V, true

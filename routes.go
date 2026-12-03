@@ -51,6 +51,11 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, st, msg)
 			return
 		}
+		if !a.tryRun() {
+			writeErr(w, http.StatusConflict, "已有签到任务在执行，请稍后再试")
+			return
+		}
+		defer a.doneRun()
 		writeJSON(w, http.StatusOK, a.runAll(r.Context(), false))
 		return
 
@@ -79,6 +84,11 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, st, msg)
 			return
 		}
+		if !a.tryRun() {
+			writeErr(w, http.StatusConflict, "已有签到任务在执行，请稍后再试")
+			return
+		}
+		defer a.doneRun()
 		writeJSON(w, http.StatusOK, a.runAll(r.Context(), r.URL.Query().Get("force") == "1"))
 		return
 	}

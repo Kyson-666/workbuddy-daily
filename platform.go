@@ -67,6 +67,18 @@ type Account struct {
 	PlatformCode  string `json:"platformCode"`
 	Source        string `json:"source"`
 
+	// WorkBuddy 成长中心（其余平台留空）。
+	// 全部为新增字段：旧密文记录缺少这些键时按零值处理，无需迁移；
+	// 严禁修改上面任何既有字段的 JSON tag（会让旧记录解不开）。
+	UID           string   `json:"uid,omitempty"`           // 成长中心 X-User-Id
+	GrowthDate    string   `json:"growthDate,omitempty"`    // 最近一次尝试日期 YYYY-MM-DD
+	GrowthOK      bool     `json:"growthOk,omitempty"`      // 该日期是否全部成功
+	GrowthMsg     string   `json:"growthMsg,omitempty"`     // 最近一次摘要
+	GrowthCredit  *float64 `json:"growthCredit,omitempty"`  // 本次领到积分
+	GrowthEnergy  *float64 `json:"growthEnergy,omitempty"`  // 能量余额
+	GrowthStreak  *float64 `json:"growthStreak,omitempty"`  // 连签天数
+	GrowthBalance *float64 `json:"growthBalance,omitempty"` // 积分余额
+
 	// 新平台的私有字段放这里，加平台不用改结构体
 	Ext map[string]any `json:"ext,omitempty"`
 }
@@ -533,9 +545,22 @@ func (a *App) runPlatform(ctx context.Context, p Platform, force bool) runSummar
 		if err != nil || acct == nil {
 			continue
 		}
-		results = append(results, p.Signin(ctx, a, acct, force))
+		results = append(results, a.signinSafe(ctx, p, acct, force))
 	}
 	return newSummary(results)
+}
+
+// signinSafe 单账号 panic 隔离：一个账号的内部异常不能掀掉整轮，
+// 更不能打死调度 goroutine（HTTP 路径有 net/http 兜底，定时路径没有）。
+func (a *App) signinSafe(ctx context.Context, p Platform, acct *Account, force bool) (res signinResult) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			res = signinResult{ID: acct.ID, Label: acct.Label, State: "error",
+				Msg: fmt.Sprintf("内部异常：%v", rec)}
+			logf("   ! %s %s panic 已恢复: %v", p.Label(), acct.Label, rec)
+		}
+	}()
+	return p.Signin(ctx, a, acct, force)
 }
 
 // runAll 遍历注册表，键名就是平台 key（/trae、/wb… 的 cron 输出结构不变）。
@@ -567,6 +592,11 @@ func (a *App) routePlatformAPI(w http.ResponseWriter, r *http.Request, p Platfor
 	case sub == "/list" && method == http.MethodGet:
 		a.handleList(w, r, p)
 	case sub == "/run" && method == http.MethodPost:
+		if !a.tryRun() {
+			writeErr(w, http.StatusConflict, "已有签到任务在执行，请稍后再试")
+			return
+		}
+		defer a.doneRun()
 		writeJSON(w, http.StatusOK, a.runPlatform(r.Context(), p, r.URL.Query().Get("force") == "1"))
 	case sub == "/login/start" && method == http.MethodPost:
 		a.handleLoginStart(w, r, p)

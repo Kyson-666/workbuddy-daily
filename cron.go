@@ -37,7 +37,10 @@ func (a *App) StartScheduler(ctx context.Context) {
 					continue
 				}
 				fired[want] = day
-				a.runScheduled(want)
+				// 异步分派：一轮任务可能跑很久（成长中心单账号最长 120s），
+				// 同步执行会阻塞心跳、让后续时间点整分钟被错过（如 08:05 保活挤掉 08:10 签到）。
+				// fired 已在分派前写入，不会重复触发；并发安全由 runScheduled 的运行锁保证。
+				go a.runScheduled(want)
 			}
 		}
 
@@ -59,9 +62,21 @@ func (a *App) StartScheduler(ctx context.Context) {
 //  3. DuMateKeepaliveSlots —— DuMate 专属会话保活（只读 loginBonusInfo）
 //
 // 时间点配重时以序号小的为准：签到永远优先于保活，绝不会因为配重而漏签。
+// 运行锁串行化所有定时/手动任务；调度 goroutine 里的 panic 必须兜住，否则整个进程会死。
 func (a *App) runScheduled(slot string) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			logf("   ! 定时任务 %s 内部异常已恢复: %v", slot, rec)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+
+	if !a.waitRun(ctx) {
+		logf("   ! 定时任务 %s 等待运行锁超时，本轮跳过", slot)
+		return
+	}
+	defer a.doneRun()
 
 	if slot == a.cfg.KeepaliveSlot {
 		a.runKeepalive(ctx)
@@ -96,6 +111,32 @@ func (a *App) runSigninSlot(ctx context.Context, slot string) {
 		}
 	}
 	logf("⏰ 定时签到结束，用时 %.1fs", time.Since(started).Seconds())
+	if a.cfg.GrowthEnabled {
+		ok, fail := a.wbGrowthDayStats(bjDay(time.Now().UnixMilli(), a.cfg.Loc))
+		logf("   成长中心 成功 %d · 失败 %d", ok, fail)
+	}
+}
+
+// wbGrowthDayStats 统计今天跑过成长中心的账号：GrowthOK 二分（成功/失败），
+// 没跑过的（GrowthDate 不是今天）不计入。
+func (a *App) wbGrowthDayStats(today string) (ok, fail int) {
+	st := a.storeOf("wb")
+	list, err := st.ListMeta()
+	if err != nil {
+		return 0, 0
+	}
+	for _, meta := range list {
+		acct, err := st.Get(meta.ID)
+		if err != nil || acct == nil || acct.GrowthDate != today {
+			continue
+		}
+		if acct.GrowthOK {
+			ok++
+		} else {
+			fail++
+		}
+	}
+	return ok, fail
 }
 
 func slotIn(list []string, s string) bool {

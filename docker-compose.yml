@@ -24,5 +24,11 @@ services:
       LOG_DIR: ${LOG_DIR:-}
       LOG_FILE: ${LOG_FILE:-}
       LOG_KEEP_DAYS: ${LOG_KEEP_DAYS:-}
+      # WorkBuddy 成长中心（默认关闭）：开启后在签到之后自动领任务/礼包/兑换/盲盒
+      WB_GROWTH_ENABLED: ${WB_GROWTH_ENABLED:-}
+      # 补登卡（默认关闭）：只补当月、今天之前、确实断签的日期
+      WB_GROWTH_MAKEUP: ${WB_GROWTH_MAKEUP:-}
+      # 单账号单轮时间预算（秒），默认 120，允许 30–600
+      WB_GROWTH_BUDGET_SECONDS: ${WB_GROWTH_BUDGET_SECONDS:-}
     volumes:
       - ./data:/data

@@ -316,3 +316,32 @@ func TestParseLogFileDay(t *testing.T) {
 		}
 	}
 }
+
+// 非 UTC 时区（UTC-5）下清理边界不得差一天：文件名日期是日历日，
+// cutoff 必须与 parseLogFileDay 同一参照系（UTC）构造。
+func TestDailyLogWriterCleanupNonUTCBoundary(t *testing.T) {
+	dir := t.TempDir()
+	loc := time.FixedZone("UTC-5", -5*3600)
+	day := time.Date(2026, 11, 30, 10, 0, 0, 0, loc)
+
+	for _, name := range []string{
+		"checkin-2026-11-16.log", // 窗口外一天，删
+		"checkin-2026-11-17.log", // 窗口边界（含今天共 14 天），留
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := newDailyLogWriterWithClock(dir, loc, 14, func() time.Time { return day })
+	if err != nil {
+		t.Fatalf("newDailyLogWriter: %v", err)
+	}
+	defer w.Close()
+
+	if _, err := os.Stat(filepath.Join(dir, "checkin-2026-11-16.log")); !os.IsNotExist(err) {
+		t.Error("窗口外的日志应被清理")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "checkin-2026-11-17.log")); err != nil {
+		t.Errorf("UTC-5 时区下边界日志被误删: %v", err)
+	}
+}

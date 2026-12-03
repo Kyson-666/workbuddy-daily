@@ -341,3 +341,70 @@ func TestQoderKeepalive(t *testing.T) {
 		t.Fatal("令牌还早，不该刷新")
 	}
 }
+
+/* ---------------- 审查修复回归：401 按错误类型判定 ---------------- */
+
+// 活动查询 401 → 刷新一次再试（不依赖错误文案的字符串匹配）。
+func TestQoderCampaigns401RefreshRetry(t *testing.T) {
+	app := newTestApp(t)
+	acct := qoderTestAccount()
+	if err := app.qoderAppend(acct); err != nil {
+		t.Fatalf("落盘失败: %v", err)
+	}
+
+	var campCalls, refreshCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == epQoderCampaigns:
+			campCalls++
+			if campCalls == 1 {
+				w.WriteHeader(401)
+				writeTestJSON(w, map[string]any{"message": "expired"})
+				return
+			}
+			writeTestJSON(w, qoderCampaignJSON(qoderStatusClaimable, 100))
+		case r.URL.Path == epQoderRefresh:
+			refreshCalls++
+			writeTestJSON(w, map[string]any{"token": tokenExpIn(24 * time.Hour), "refreshToken": "RT-NEW"})
+		case strings.HasSuffix(r.URL.Path, "/claim"):
+			writeTestJSON(w, map[string]any{"data": map[string]any{
+				"status": qoderStatusClaimed, "benefit": map[string]any{"amount": 100}}})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	old := qoderAPIBase
+	qoderAPIBase = srv.URL
+	defer func() { qoderAPIBase = old }()
+
+	res := app.qoderSigninOne(context.Background(), acct, false)
+	if res.State != "checked" {
+		t.Fatalf("401 刷新后应领取成功，实际 %s（%s）", res.State, res.Msg)
+	}
+	if campCalls != 2 || refreshCalls != 1 {
+		t.Fatalf("应为 活动查询2次/刷新1次，实际 %d/%d", campCalls, refreshCalls)
+	}
+	if acct.RefreshToken != "RT-NEW" {
+		t.Fatalf("轮换后的 refreshToken 没落盘: %s", acct.RefreshToken)
+	}
+}
+
+// 活动查询 401 且刷新也失败 → token_dead（按类型判定，不靠文案）。
+func TestQoderCampaigns401RefreshDead(t *testing.T) {
+	app := newTestApp(t)
+	acct := qoderTestAccount()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		writeTestJSON(w, map[string]any{"message": "expired"})
+	}))
+	defer srv.Close()
+	old := qoderAPIBase
+	qoderAPIBase = srv.URL
+	defer func() { qoderAPIBase = old }()
+
+	res := app.qoderSigninOne(context.Background(), acct, false)
+	if res.State != "token_dead" {
+		t.Fatalf("应为 token_dead，实际 %s（%s）", res.State, res.Msg)
+	}
+}

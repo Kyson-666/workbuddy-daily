@@ -242,10 +242,16 @@ func (a *App) wbDoCheckin(ctx context.Context, accessToken string) wbCheckinResu
 func (a *App) wbSigninOne(ctx context.Context, acct *WBAccount, force bool) signinResult {
 	now := time.Now().UnixMilli()
 	today := bjDay(now, a.cfg.Loc)
+	growthDue := a.cfg.GrowthEnabled && !(acct.GrowthDate == today && acct.GrowthOK)
 
 	// 今天已成功过、且没要求强制，直接跳过（省一次请求，也避免无谓刷新）
 	if !force && acct.LastOkDate == today && acct.LastState != "error" {
-		return signinResult{ID: acct.ID, Label: acct.Label, State: "skipped", Msg: "今日已完成"}
+		if !growthDue {
+			return signinResult{ID: acct.ID, Label: acct.Label, State: "skipped", Msg: "今日已完成"}
+		}
+		// 签到已完成、但成长中心今天还没跑过（或上次失败）：只补跑成长中心。
+		// 这条路径会多刷新一次令牌，但每天最多一次，且失败不改变签到语义。
+		return a.wbCatchUpGrowth(ctx, acct, today)
 	}
 
 	tokens, err := a.wbRefreshTokens(ctx, acct.RefreshToken)
@@ -263,8 +269,11 @@ func (a *App) wbSigninOne(ctx context.Context, acct *WBAccount, force bool) sign
 	}
 
 	// 先落盘新令牌。哪怕后面签到失败，令牌链也不能断。
+	// refreshToken 是轮换制：旧 RT 此刻已作废，必须立即写盘——
+	// 成长中心可能跑上几分钟，期间进程重启/崩溃也不能丢掉新 RT（与 Trae/Qoder 对齐）。
 	acct.RefreshToken = tokens.RefreshToken
 	acct.TokenRefreshedAt = now
+	_ = a.wbPut(acct)
 
 	result := a.wbDoCheckin(ctx, tokens.AccessToken)
 
@@ -303,9 +312,35 @@ func (a *App) wbSigninOne(ctx context.Context, acct *WBAccount, force bool) sign
 		}
 	}
 
+	// 成长中心：复用本轮 accessToken，不额外刷新；任何失败都不覆盖上面的签到字段。
+	// 注意：force=1 会绕过「每天最多一次」重跑整轮（含抽奖/开盒等不可逆写），属手动强制语义。
+	if a.cfg.GrowthEnabled {
+		a.wbGrowOne(ctx, acct, tokens.AccessToken, today)
+	}
+
 	_ = a.wbPut(acct)
 	return signinResult{ID: acct.ID, Label: acct.Label, State: acct.LastState, Msg: acct.LastMsg,
 		Streak: streak, Total: total}
+}
+
+// wbCatchUpGrowth 只补跑成长中心：签到今天已完成，但成长中心未跑或上次失败。
+// 会刷新一次令牌（每天最多一次）；刷新失败只记成长中心状态，不动签到字段。
+func (a *App) wbCatchUpGrowth(ctx context.Context, acct *WBAccount, today string) signinResult {
+	tokens, err := a.wbRefreshTokens(ctx, acct.RefreshToken)
+	if err != nil {
+		acct.GrowthDate = today
+		acct.GrowthOK = false
+		acct.GrowthMsg = "跳过：令牌刷新失败"
+		_ = a.wbPut(acct)
+		logf("[growth] %s 补跑失败：%v", acct.Label, err)
+		return signinResult{ID: acct.ID, Label: acct.Label, State: "skipped", Msg: "今日已完成"}
+	}
+	acct.RefreshToken = tokens.RefreshToken
+	acct.TokenRefreshedAt = time.Now().UnixMilli()
+	_ = a.wbPut(acct) // 轮换后的新 RT 立即落盘，成长中心执行期间崩溃也不断令牌链
+	a.wbGrowOne(ctx, acct, tokens.AccessToken, today)
+	_ = a.wbPut(acct)
+	return signinResult{ID: acct.ID, Label: acct.Label, State: "skipped", Msg: "今日已完成"}
 }
 
 /* ================================================================== */
@@ -329,10 +364,15 @@ func (p *wbPlatform) Metrics() []Metric {
 func (p *wbPlatform) Describe(acct *Account, v viewCtx) (string, string, string) {
 	switch {
 	case v.SignedToday:
+		// 保持原有语义：只有 checked 才展示签到到账文案；成长中心摘要始终追加。
+		msg := ""
 		if acct.LastState == "checked" {
-			return "已签", "ok", acct.LastMsg
+			msg = acct.LastMsg
 		}
-		return "已签", "ok", ""
+		if g := strings.TrimSpace(acct.GrowthMsg); g != "" {
+			msg = joinNonEmpty(msg, "成长中心："+g)
+		}
+		return "已签", "ok", msg
 	case acct.LastState == "token_dead":
 		return "令牌失效", "bad", acct.LastMsg
 	case acct.LastState == "error" && v.RanToday:

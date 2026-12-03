@@ -111,6 +111,12 @@ func qoderErrText(res httpResult, prefix string) string {
 /* 令牌                                                               */
 /* ------------------------------------------------------------------ */
 
+// qoderTokenError 标记「认证失败」类错误（刷新 401/403、活动查询 401）。
+// 用类型判定代替字符串匹配，错误文案改动不会悄悄破坏重试/状态分类逻辑。
+type qoderTokenError struct{ msg string }
+
+func (e *qoderTokenError) Error() string { return e.msg }
+
 // qoderRefreshTokens 换一对新令牌；响应里没有新 refreshToken 时沿用旧的。
 func (a *App) qoderRefreshTokens(ctx context.Context, refreshToken string) (tokenPair, error) {
 	res, err := qoderDo(ctx, http.MethodPost, epQoderRefresh, "", map[string]any{"refresh_token": refreshToken}, false)
@@ -118,7 +124,7 @@ func (a *App) qoderRefreshTokens(ctx context.Context, refreshToken string) (toke
 		return tokenPair{}, err
 	}
 	if res.Status == 401 || res.Status == 403 {
-		return tokenPair{}, errors.New("refreshToken 已失效，请重新登录")
+		return tokenPair{}, &qoderTokenError{msg: "refreshToken 已失效，请重新登录"}
 	}
 	if res.Status != 200 {
 		return tokenPair{}, errors.New(qoderErrText(res, "刷新失败"))
@@ -230,6 +236,9 @@ func (a *App) qoderCampaigns(ctx context.Context, at string) ([]qoderCampaign, e
 	if err != nil {
 		return nil, err
 	}
+	if res.Status == 401 {
+		return nil, &qoderTokenError{msg: qoderErrText(res, "查询活动失败")}
+	}
 	if res.Status != 200 {
 		return nil, errors.New(qoderErrText(res, "查询活动失败"))
 	}
@@ -330,9 +339,10 @@ func (a *App) qoderSigninOne(ctx context.Context, acct *Account, force bool) sig
 		}
 	}
 
-	// 2) 活动列表：401 就刷新一次再试
+	// 2) 活动列表：401 就刷新一次再试（按错误类型判定，不依赖文案）
 	camps, err := a.qoderCampaigns(ctx, at)
-	if err != nil && strings.Contains(err.Error(), "HTTP 401") {
+	var tokenErr *qoderTokenError
+	if err != nil && errors.As(err, &tokenErr) {
 		if pair, rerr := a.qoderRefreshTokens(ctx, acct.RefreshToken); rerr == nil {
 			at = pair.AccessToken
 			acct.RefreshToken = pair.RefreshToken
@@ -345,7 +355,7 @@ func (a *App) qoderSigninOne(ctx context.Context, acct *Account, force bool) sig
 	}
 	if err != nil {
 		state := "error"
-		if strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "refreshToken 已失效") {
+		if errors.As(err, &tokenErr) {
 			state = "token_dead"
 		}
 		acct.LastState = state
