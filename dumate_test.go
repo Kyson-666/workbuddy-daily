@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -53,10 +54,17 @@ type dumateUpstream struct {
 	mode        string // "" / "html" / "redirect"
 
 	markIssuedOnClaim bool // 领取调用时把 issued 翻 true（模拟别的设备抢先签了）
-	lastCSRF    string
-	lastXRW     string
-	lastOrigin  string
-	lastReferer string
+	lastCSRF          string
+	lastXRW           string
+	lastOrigin        string
+	lastReferer       string
+
+	// 客户端版本校验（410105）相关
+	claimReject410105   int      // 前 N 次领取调用返回 410105（模拟上游版本校验拒绝）
+	lastVersionHdr      string   // 最近一次请求的 dumate-version 头
+	lastClientTypeHdr   string   // 最近一次请求的 X-Dumate-Client-Type 头
+	claimVersionHdrs    []string // 每次领取请求携带的 dumate-version（按调用顺序）
+	claimClientTypeHdrs []string // 每次领取请求携带的 X-Dumate-Client-Type（按调用顺序）
 }
 
 func (u *dumateUpstream) handler(t *testing.T) http.HandlerFunc {
@@ -74,6 +82,8 @@ func (u *dumateUpstream) handler(t *testing.T) http.HandlerFunc {
 			u.lastXRW = r.Header.Get("X-Requested-With")
 			u.lastOrigin = r.Header.Get("Origin")
 			u.lastReferer = r.Header.Get("Referer")
+			u.lastVersionHdr = r.Header.Get("dumate-version")
+			u.lastClientTypeHdr = r.Header.Get("X-Dumate-Client-Type")
 			if u.infoStatus != 0 && u.infoStatus != 200 {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(u.infoStatus)
@@ -112,6 +122,20 @@ func (u *dumateUpstream) handler(t *testing.T) http.HandlerFunc {
 			}
 			if r.Header.Get("csrftoken") == "" {
 				t.Errorf("领取请求缺 csrftoken 头")
+			}
+			u.lastVersionHdr = r.Header.Get("dumate-version")
+			u.lastClientTypeHdr = r.Header.Get("X-Dumate-Client-Type")
+			u.claimVersionHdrs = append(u.claimVersionHdrs, r.Header.Get("dumate-version"))
+			u.claimClientTypeHdrs = append(u.claimClientTypeHdrs, r.Header.Get("X-Dumate-Client-Type"))
+			if u.claimReject410105 > 0 {
+				u.claimReject410105--
+				writeTestJSON(w, map[string]any{
+					"code":    410105,
+					"message": "您当前版本无法参加此活动，请更新成最新版本",
+					"success": false,
+					"result":  false,
+				})
+				return
 			}
 			if u.claimStatus != 0 && u.claimStatus != 200 {
 				w.Header().Set("Content-Type", "application/json")
@@ -586,5 +610,322 @@ func TestDumateClaimRouteWithCookiesBody(t *testing.T) {
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || !out.OK || out.ID == "" {
 		t.Fatalf("claim 响应不对: %s", rec.Body.String())
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* 客户端版本校验（410105）修复                                          */
+/* ------------------------------------------------------------------ */
+
+// init 在测试进程里预置版本缓存为「已拉取」状态，避免既有用例因调用
+// dumateHeaders → dumateCurrentVersion 而触发真实版本源网络请求。
+// 需要验证拉取/刷新的用例自行调用 snapshotDumateVersionCache + 置过期。
+func init() {
+	st := dumateVersionCache
+	st.mu.Lock()
+	st.version = dumateClientVersion
+	st.expiresAt = time.Now().Add(dumateVersionCacheTTL)
+	st.lastErr = nil
+	st.mu.Unlock()
+}
+
+type dumateVersionSnap struct {
+	version   string
+	expiresAt time.Time
+	lastErr   error
+}
+
+// snapshotDumateVersionCache 抓当前版本缓存状态，返回恢复函数（用例之间隔离）。
+func snapshotDumateVersionCache() (dumateVersionSnap, func()) {
+	st := dumateVersionCache
+	st.mu.Lock()
+	snap := dumateVersionSnap{version: st.version, expiresAt: st.expiresAt, lastErr: st.lastErr}
+	st.mu.Unlock()
+	return snap, func() {
+		st.mu.Lock()
+		st.version, st.expiresAt, st.lastErr = snap.version, snap.expiresAt, snap.lastErr
+		st.mu.Unlock()
+	}
+}
+
+// setDumateVersionCache 直接摆布版本缓存状态（version + 到期时间）。
+func setDumateVersionCache(version string, expiresAt time.Time) {
+	st := dumateVersionCache
+	st.mu.Lock()
+	st.version = version
+	st.expiresAt = expiresAt
+	st.lastErr = nil
+	st.mu.Unlock()
+}
+
+// withDumateVersionSource 把版本源指向假服务，返回请求计数与恢复函数。
+func withDumateVersionSource(t *testing.T, handler http.HandlerFunc) (*int32, func()) {
+	t.Helper()
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		handler(w, r)
+	}))
+	old := dumateVersionSourceURL
+	dumateVersionSourceURL = srv.URL
+	return &calls, func() {
+		dumateVersionSourceURL = old
+		srv.Close()
+	}
+}
+
+// req 1：dumateHeaders 必须带 dumate-version（非空）与 X-Dumate-Client-Type: desktop
+func TestDumateHeadersIncludeVersionAndClientType(t *testing.T) {
+	_, restore := snapshotDumateVersionCache()
+	defer restore()
+
+	app := newTestApp(t)
+	h := app.dumateHeaders(dumateTestCookies())
+
+	if strings.TrimSpace(h["dumate-version"]) == "" {
+		t.Fatalf("dumate-version 头为空: %+v", h)
+	}
+	if h["X-Dumate-Client-Type"] != "desktop" {
+		t.Fatalf("X-Dumate-Client-Type 应为 desktop，得到 %q", h["X-Dumate-Client-Type"])
+	}
+}
+
+// req 2：latest.yml 只解析 version 行；CRLF 容错；格式异常/缺行不 panic
+func TestParseDumateVersionLatestYml(t *testing.T) {
+	yml := "version: 1.2.3\nfiles:\n  - url: DuMate-Setup-1.2.3.exe\n    sha512: abc123\npath: DuMate-Setup-1.2.3.exe\nreleaseDate: 2026-12-20T00:00:00.000Z\n"
+	if got, ok := parseDumateVersion(yml); !ok || got != "1.2.3" {
+		t.Fatalf("应解析出 1.2.3，得到 %q (ok=%v)", got, ok)
+	}
+	crlf := "version: 1.0.103\r\nfiles:\r\n  - url: x.exe\r\n"
+	if got, ok := parseDumateVersion(crlf); !ok || got != "1.0.103" {
+		t.Fatalf("CRLF 应解析出 1.0.103，得到 %q (ok=%v)", got, ok)
+	}
+	// 缺 version 行 / 格式异常：不 panic，返回 ok=false
+	for _, bad := range []string{
+		"",
+		"files:\n  - url: x.exe\n",
+		"version:\n",
+		"version: not-a-number\n",
+		"<html>not yaml</html>",
+	} {
+		if got, ok := parseDumateVersion(bad); ok {
+			t.Fatalf("异常内容 %q 不应解析出版本，得到 %q", bad, got)
+		}
+	}
+}
+
+// req 2 + 6（上半）：拉取失败/格式异常时静默回退（上次成功值 或 兜底常量），不 panic
+func TestDumateCurrentVersionFallback(t *testing.T) {
+	_, restore := snapshotDumateVersionCache()
+	defer restore()
+
+	// (a) 格式异常（200 但不是 latest.yml）→ 回退兜底常量
+	setDumateVersionCache(dumateClientVersion, time.Time{}) // 置过期，强制拉取
+	_, restoreSrc := withDumateVersionSource(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "garbage without version line\n")
+	})
+	if got := dumateCurrentVersion(); got != dumateClientVersion {
+		t.Fatalf("格式异常应回退兜底常量 %q，得到 %q", dumateClientVersion, got)
+	}
+	restoreSrc()
+
+	// (b) HTTP 500 → 回退「上次成功值」
+	setDumateVersionCache("1.0.77", time.Time{}) // 上次成功值 + 置过期
+	_, restoreSrc = withDumateVersionSource(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	if got := dumateCurrentVersion(); got != "1.0.77" {
+		t.Fatalf("HTTP 500 应回退上次成功值 1.0.77，得到 %q", got)
+	}
+	restoreSrc()
+
+	// (c) 连接失败（已关闭的服务）→ 回退上次成功值
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	oldURL := dumateVersionSourceURL
+	dumateVersionSourceURL = deadURL
+	setDumateVersionCache("1.0.88", time.Time{})
+	if got := dumateCurrentVersion(); got != "1.0.88" {
+		t.Fatalf("连接失败应回退上次成功值 1.0.88，得到 %q", got)
+	}
+	dumateVersionSourceURL = oldURL
+}
+
+// req 3：签到请求确实带上了版本头（断言 mock server 收到的 header）
+func TestDumateSigninSendsVersionHeaders(t *testing.T) {
+	app := newTestApp(t)
+	acct := dumateTestAccount()
+	mustNoErr(t, app.dumateAppend(acct))
+
+	_, restore := snapshotDumateVersionCache()
+	defer restore()
+
+	// 过期缓存 + 假版本源给出 9.9.9 → 签到请求应带 dumate-version=9.9.9
+	setDumateVersionCache(dumateClientVersion, time.Time{})
+	srcCalls, restoreSrc := withDumateVersionSource(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("版本源应 GET，收到 %s", r.Method)
+		}
+		_, _ = io.WriteString(w, "version: 9.9.9\nfiles:\n  - url: x\n")
+	})
+	defer restoreSrc()
+
+	u := &dumateUpstream{issued: false, totalTimes: 1, totalPoints: 500}
+	defer withDumateUpstream(t, u)()
+
+	res := app.dumateSigninOne(context.Background(), acct, false)
+	if res.State != "checked" {
+		t.Fatalf("期望 checked，得到 %s（%s）", res.State, res.Msg)
+	}
+	if atomic.LoadInt32(srcCalls) == 0 {
+		t.Fatal("签到前应已拉取版本源")
+	}
+	if len(u.claimVersionHdrs) != 1 || u.claimVersionHdrs[0] != "9.9.9" {
+		t.Fatalf("签到请求应带 dumate-version=9.9.9，实得 %v", u.claimVersionHdrs)
+	}
+	if len(u.claimClientTypeHdrs) != 1 || u.claimClientTypeHdrs[0] != "desktop" {
+		t.Fatalf("签到请求应带 X-Dumate-Client-Type=desktop，实得 %v", u.claimClientTypeHdrs)
+	}
+}
+
+// req 4：上游 410105 → 强制刷新版本号并重试一次（签到端点 2 次、版本源被请求）
+func TestDumateSigninRetriesOnceOn410105(t *testing.T) {
+	app := newTestApp(t)
+	acct := dumateTestAccount()
+	mustNoErr(t, app.dumateAppend(acct))
+
+	_, restore := snapshotDumateVersionCache()
+	defer restore()
+
+	// 缓存里是旧版本 1.0.90 且未过期（不会自己拉）；410105 才触发强制刷新到 1.0.103
+	setDumateVersionCache("1.0.90", time.Now().Add(dumateVersionCacheTTL))
+	srcCalls, restoreSrc := withDumateVersionSource(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "version: 1.0.103\nfiles:\n  - url: x\n")
+	})
+	defer restoreSrc()
+
+	// 第一次领取返回 410105，第二次成功
+	u := &dumateUpstream{
+		issued: false, totalTimes: 1, totalPoints: 500,
+		claimReject410105: 1,
+	}
+	defer withDumateUpstream(t, u)()
+
+	res := app.dumateSigninOne(context.Background(), acct, false)
+	if res.State != "checked" {
+		t.Fatalf("410105 重试后应 checked，得到 %s（%s）", res.State, res.Msg)
+	}
+	if u.claimCalls != 2 {
+		t.Fatalf("410105 应重试一次（签到端点 2 次），实得 %d", u.claimCalls)
+	}
+	if atomic.LoadInt32(srcCalls) == 0 {
+		t.Fatal("410105 应触发版本源刷新请求")
+	}
+	if len(u.claimVersionHdrs) != 2 ||
+		u.claimVersionHdrs[0] != "1.0.90" || u.claimVersionHdrs[1] != "1.0.103" {
+		t.Fatalf("首次应用旧版 1.0.90、重试应用刷新后 1.0.103，实得 %v", u.claimVersionHdrs)
+	}
+}
+
+// req 5：410105 且重试仍失败 → 账号不是 token_dead，状态为普通 error，信息含「版本」
+func TestDumateSignin410105TwiceStaysErrorNotTokenDead(t *testing.T) {
+	app := newTestApp(t)
+	acct := dumateTestAccount()
+	mustNoErr(t, app.dumateAppend(acct))
+
+	_, restore := snapshotDumateVersionCache()
+	defer restore()
+
+	setDumateVersionCache("1.0.90", time.Now().Add(dumateVersionCacheTTL))
+	_, restoreSrc := withDumateVersionSource(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "version: 1.0.103\nfiles:\n  - url: x\n")
+	})
+	defer restoreSrc()
+
+	// 每次领取都被版本校验拒绝（含重试）
+	u := &dumateUpstream{
+		issued: false, totalTimes: 1, totalPoints: 500,
+		claimReject410105: 99,
+	}
+	defer withDumateUpstream(t, u)()
+
+	res := app.dumateSigninOne(context.Background(), acct, false)
+
+	if u.claimCalls != 2 {
+		t.Fatalf("只应重试一次（签到端点 2 次），实得 %d", u.claimCalls)
+	}
+	if res.State != "error" {
+		t.Fatalf("410105 重试仍失败应为 error，得到 %s（%s）", res.State, res.Msg)
+	}
+	if acct.LastState == "token_dead" {
+		t.Fatal("410105 不是 Cookie 失效，不应标 token_dead")
+	}
+	if acct.LastState != "error" {
+		t.Fatalf("LastState 应为 error，得到 %q", acct.LastState)
+	}
+	if !strings.Contains(res.Msg, "版本") {
+		t.Fatalf("错误信息应指出上游要求客户端版本，实得: %s", res.Msg)
+	}
+	if acct.LastOkDate != "" {
+		t.Fatal("失败不应记 LastOkDate")
+	}
+}
+
+// req 6（下半）：拉取 latest.yml 失败（500 / 连接失败）→ 签到仍用兜底版本正常发出请求
+func TestDumateSigninProceedsWhenVersionSourceFails(t *testing.T) {
+	app := newTestApp(t)
+	acct := dumateTestAccount()
+	mustNoErr(t, app.dumateAppend(acct))
+
+	_, restore := snapshotDumateVersionCache()
+	defer restore()
+
+	setDumateVersionCache(dumateClientVersion, time.Time{}) // 过期 → 签到时必拉
+	_, restoreSrc := withDumateVersionSource(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	defer restoreSrc()
+
+	u := &dumateUpstream{issued: false, totalTimes: 1, totalPoints: 500}
+	defer withDumateUpstream(t, u)()
+
+	res := app.dumateSigninOne(context.Background(), acct, false)
+	if res.State != "checked" {
+		t.Fatalf("版本源 500 不应中断签到，得到 %s（%s）", res.State, res.Msg)
+	}
+	if len(u.claimVersionHdrs) != 1 || u.claimVersionHdrs[0] != dumateClientVersion {
+		t.Fatalf("应使用兜底版本 %q 发请求，实得 %v", dumateClientVersion, u.claimVersionHdrs)
+	}
+}
+
+// req 6（连接失败变体）：版本源连不上 → 签到仍用兜底版本正常发出请求
+func TestDumateSigninProceedsWhenVersionSourceUnreachable(t *testing.T) {
+	app := newTestApp(t)
+	acct := dumateTestAccount()
+	mustNoErr(t, app.dumateAppend(acct))
+
+	_, restore := snapshotDumateVersionCache()
+	defer restore()
+
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	oldURL := dumateVersionSourceURL
+	dumateVersionSourceURL = deadURL
+	defer func() { dumateVersionSourceURL = oldURL }()
+
+	setDumateVersionCache(dumateClientVersion, time.Time{}) // 过期 → 签到时必拉（必失败）
+
+	u := &dumateUpstream{issued: false, totalTimes: 1, totalPoints: 500}
+	defer withDumateUpstream(t, u)()
+
+	res := app.dumateSigninOne(context.Background(), acct, false)
+	if res.State != "checked" {
+		t.Fatalf("版本源连接失败不应中断签到，得到 %s（%s）", res.State, res.Msg)
+	}
+	if len(u.claimVersionHdrs) != 1 || u.claimVersionHdrs[0] != dumateClientVersion {
+		t.Fatalf("应使用兜底版本 %q 发请求，实得 %v", dumateClientVersion, u.claimVersionHdrs)
 	}
 }

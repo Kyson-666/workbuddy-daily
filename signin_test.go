@@ -42,6 +42,7 @@ func newTestApp(t *testing.T) *App {
 	a.registerPlatform(&wbPlatform{})
 	a.registerPlatform(&qoderPlatform{})
 	a.registerPlatform(&dumatePlatform{})
+	a.registerPlatform(&loomyPlatform{})
 	return a
 }
 

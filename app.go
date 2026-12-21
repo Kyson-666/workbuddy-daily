@@ -67,6 +67,7 @@ func NewApp(cfg *Config) (*App, error) {
 	a.registerPlatform(&wbPlatform{})
 	a.registerPlatform(&qoderPlatform{})
 	a.registerPlatform(&dumatePlatform{})
+	a.registerPlatform(&loomyPlatform{})
 	return a, nil
 }
 

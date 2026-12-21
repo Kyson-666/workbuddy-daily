@@ -193,16 +193,22 @@ func dumateCSRFOf(cookies []dumateCookie) string {
 }
 
 // dumateHeaders 控制台接口要求的完整请求头（缺 csrftoken 会 302 到登录页）。
+//
+// 版本头（dumate-version / X-Dumate-Client-Type）对所有 DuMate 请求生效：
+// 上游在签到接口上新增了客户端版本校验（缺版本或版本过旧返回 code=410105），
+// 带上版本头与 Electron 客户端行为一致（只读接口不做版本校验，带无害）。
 func (a *App) dumateHeaders(cookies []dumateCookie) map[string]string {
 	return map[string]string{
-		"Cookie":           cookieHeaderOf(cookies),
-		"Accept":           "application/json, text/plain, */*",
-		"Content-Type":     "application/json",
-		"X-Requested-With": "XMLHttpRequest",
-		"Origin":           dumateConsoleBase,
-		"Referer":          dumateConsoleBase + "/",
-		"User-Agent":       dumateUA,
-		"csrftoken":        dumateCSRFOf(cookies),
+		"Cookie":               cookieHeaderOf(cookies),
+		"Accept":               "application/json, text/plain, */*",
+		"Content-Type":         "application/json",
+		"X-Requested-With":     "XMLHttpRequest",
+		"Origin":               dumateConsoleBase,
+		"Referer":              dumateConsoleBase + "/",
+		"User-Agent":           dumateUA,
+		"csrftoken":            dumateCSRFOf(cookies),
+		"dumate-version":       dumateCurrentVersion(),
+		"X-Dumate-Client-Type": "desktop",
 	}
 }
 
@@ -250,7 +256,22 @@ func dumateErrText(res httpResult, prefix string) string {
 // errDumateTokenDead 标记登录态失效。
 var errDumateTokenDead = errors.New("dumate: 登录态已失效，请重新登录")
 
+// errDumateVersionRejected 标记上游以 code=410105（客户端版本校验拒绝）失败。
+// 这是版本问题不是登录态问题：绝不判 token_dead，只触发版本刷新 + 重试一次。
+var errDumateVersionRejected = errors.New("dumate: 上游以 410105 拒绝（客户端版本校验）")
+
 func isDumateTokenDead(err error) bool { return errors.Is(err, errDumateTokenDead) }
+
+// isDumateVersionRejected 判断错误是否由上游 410105（客户端版本校验拒绝）引起。
+func isDumateVersionRejected(err error) bool { return errors.Is(err, errDumateVersionRejected) }
+
+// dumateResCode 从响应 JSON 里取业务 code（数字），没有则返回 0。
+func dumateResCode(doc any) int {
+	if f, ok := asFloat(jget(doc, "code")); ok {
+		return int(f)
+	}
+	return 0
+}
 
 // dumateClassifyAuth 判断这次响应是否代表「登录态失效」。
 //
@@ -345,7 +366,32 @@ func (a *App) dumateGetBonusInfo(ctx context.Context, cookies []dumateCookie) (*
 // dumateClaimBonus 提交签到。返回本次获得的积分（未知返回 0）。
 //
 // 上游对「重复签到」会返回失败文案（不同版本文案不一样），由调用方复读状态兜底。
+//
+// 410105（「您当前版本无法参加此活动」）：上游版本校验拒绝，不是 Cookie 失效。
+// 命中后强制刷新客户端版本号（忽略缓存 TTL）并用新版本重发一次（仅重试一次，
+// 避免循环）；重试仍失败时返回明确指出「上游要求客户端版本」的错误，
+// 且不标记 token_dead（由调用方按普通 error 处理）。
 func (a *App) dumateClaimBonus(ctx context.Context, cookies []dumateCookie) (float64, error) {
+	gained, err := a.dumateClaimBonusOnce(ctx, cookies)
+	if err == nil || !isDumateVersionRejected(err) {
+		return gained, err
+	}
+	// 410105：上游要求客户端版本。强制刷新版本号后重试一次。
+	dumateForceRefreshVersion()
+	gained, retryErr := a.dumateClaimBonusOnce(ctx, cookies)
+	if retryErr == nil {
+		return gained, nil
+	}
+	if isDumateVersionRejected(retryErr) {
+		// 重试仍被版本校验拒绝：明确告知是上游版本要求，不是登录态问题
+		return 0, fmt.Errorf("领取未成功：上游要求客户端版本（dumate-version 刷新后仍返回 410105）：%s", retryErr.Error())
+	}
+	return gained, retryErr
+}
+
+// dumateClaimBonusOnce 执行一次签到 POST。返回的 error 若命中版本拒绝，
+// 会以 errDumateVersionRejected 包装，供上层识别并触发刷新重试。
+func (a *App) dumateClaimBonusOnce(ctx context.Context, cookies []dumateCookie) (float64, error) {
 	res, err := doJSON(ctx, http.MethodPost, dumateConsole+epDumateLoginBonus, a.dumateHeaders(cookies), map[string]any{}, dumateTimeout)
 	if err != nil {
 		return 0, err
@@ -364,6 +410,9 @@ func (a *App) dumateClaimBonus(ctx context.Context, cookies []dumateCookie) (flo
 		}
 		if msg == "" {
 			msg = truncate(res.Text, 120)
+		}
+		if code := dumateResCode(doc); code == 410105 {
+			return 0, fmt.Errorf("%w：%s", errDumateVersionRejected, msg)
 		}
 		return 0, fmt.Errorf("领取未成功：%s", msg)
 	}
@@ -575,8 +624,8 @@ func containsDay(days []string, today string) bool {
 /* ------------------------------------------------------------------ */
 
 func (a *App) dumateGet(id string) (*Account, error) { return a.storeOf("dumate").Get(id) }
-func (a *App) dumatePut(acct *Account) error    { return a.storeOf("dumate").Put(acct) }
-func (a *App) dumateAppend(acct *Account) error { return a.storeOf("dumate").Append(acct) }
+func (a *App) dumatePut(acct *Account) error         { return a.storeOf("dumate").Put(acct) }
+func (a *App) dumateAppend(acct *Account) error      { return a.storeOf("dumate").Append(acct) }
 
 /* ------------------------------------------------------------------ */
 /* 登录：控制台粘贴 cookie → 只读验证 → 入库                             */

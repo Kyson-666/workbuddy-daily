@@ -1,12 +1,12 @@
-# Trae + WorkBuddy + Qoder + DuMate 每日签到 · 自托管 Docker 版
+# Trae + WorkBuddy + Qoder + DuMate + Loomy 每日签到 · 自托管 Docker 版
 
 [![docker](https://github.com/Kyson-666/workbuddy-daily/actions/workflows/docker.yml/badge.svg)](https://github.com/Kyson-666/workbuddy-daily/actions/workflows/docker.yml)
 
 把几个平台的每日签到搬到自己的机器上：一个容器、一个控制台、一条定时任务。
 **登录完账号自动进列表，不用再复制回调链接。**
 
-目前内置四个平台：**Trae**（抖音扫码）、**WorkBuddy**（微信扫码）、**Qoder**（官方页面登录）、
-**DuMate**（百度搭子，粘贴 Cookie 登录，无需浏览器插件）。
+目前内置五个平台：**Trae**（抖音扫码）、**WorkBuddy**（微信扫码）、**Qoder**（官方页面登录）、
+**DuMate**（百度搭子，粘贴 Cookie 登录，无需浏览器插件）、**Loomy**（讯飞，粘贴 session 登录）。
 控制台菜单、定时任务、账号存储全部由平台注册表驱动 —— 想再加一个平台，
 只需要写一个文件、注册一行，见[第七节：扩展一个新平台](#七扩展一个新平台)。
 
@@ -137,6 +137,23 @@ docker run -d --name checkin --restart unless-stopped \
 - ⚠️ DuMate 属非官方接口使用，仅限个人自用，请勿对外分发或商用。
 
 > 备注名优先取百度账号昵称（`bce-login-display-name`），取不到时是 `DuMate-xxxx`。
+
+### Loomy（讯飞，粘贴 session 登录）
+
+讯飞 Loomy 的每日赠送走 `https://loomy.xunfei.cn/api/v1` 的积分接口，登录态是一个 **session**
+（有效期 14 天），没有可自动化的授权页，所以登录方式是**粘贴 session**：
+
+1. 点 **「添加账号」** 创建登录会话（30 分钟内有效）；
+2. 从 Loomy 客户端或抓包拿到 `session` 字符串（客户端请求头 `Authorization: Bearer <session>` 里那一段）；
+3. 回控制台粘贴 → 点 **「绑定账号」**。服务端先用它**只读查一次积分**（`GET /points/records`），
+   通过才入库；无效会立刻告诉你原因。
+
+- **签到**：每日赠送走 `POST /points/first-login`；上游表示已领取时按「今日已签」处理，不算失败。
+  写操作**不重试**（超时重试可能重复领取），只读查询可重试一次。
+- **请求头要点**：`Authorization: Bearer <session>` + `token: <session>` + `loomy-version` + `traceparent`。
+- **保活**：只做只读探活（`GET /points/records`），不发任何写请求。
+- **多账号**：按 `userid` 去重，同一 session 重复粘贴只更新，不重复建号。
+- ⚠️ Loomy 属非官方接口使用，仅限个人自用。**session 14 天过期后需重新粘贴**。
 
 ---
 
@@ -449,6 +466,21 @@ git fetch upstream && git diff upstream/main -- upstream/worker.js
 ## 版本历史
 
 版本号与 git tag 同名，同一条命令可核对：`docker run --rm ghcr.io/kyson-666/workbuddy-daily:v1.0.1` 的启动日志首行会打印 `版本 v1.0.1`。
+
+### v1.1.2（2026-12-21）
+
+**新增 Loomy（讯飞）平台；修复 DuMate 被上游版本校验拒绝导致签到失败。**
+
+- **新增 Loomy 平台**：粘贴 session 登录（有效期 14 天），支持多账号（按 `userid` 去重）。
+  签到走 `POST /api/v1/points/first-login`（每日登录赠送），只读查余额走 `GET /api/v1/points/records`；
+  写操作不重试、只读可重试一次；`100002` 判登录失效、`100001`（上游接口未开放）判普通错误、不误标失效。
+  `points/daily-check-in` 实测上游返回「资源不存在」，仅作可选尝试且失败静默，不影响签到结论。
+- **修复 DuMate 签到被拒（重要）**：百度自 12-20 起在 `loginBonus` 上新增客户端版本校验，
+  缺版本头会返回 `410105`「您当前版本无法参加此活动，请更新成最新版本」。现在请求带
+  `dumate-version`（自动从官方更新源 `latest.yml` 取最新版，24 小时缓存，抓取失败回退内置值）
+  与 `X-Dumate-Client-Type: desktop`；遇 `410105` 会强制刷新版本号并重试一次。
+  **已在真实账号上验证恢复签到。**
+- 平台数 4 → 5；原有 Trae / WorkBuddy / Qoder / DuMate 的实现与测试未改动。
 
 ### v1.1.1（2026-12-03）
 
