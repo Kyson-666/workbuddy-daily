@@ -554,59 +554,6 @@ func asFloatOrZero(v any) float64 {
 	return f
 }
 
-// TestLoomyAcctSendMsgCodeChain 短信发码：ccode=86、expire=300，返回 msgid。
-func TestLoomyAcctSendMsgCodeChain(t *testing.T) {
-	app := withLoomyAcctServer(t, func(w http.ResponseWriter, r *http.Request) {
-		m := loomyAcctVerifySignedRequest(t, r, "/login/phone/sendMsgCode", true)
-		p := asMap(m["param"])
-		if asString(p["ccode"]) != "86" {
-			t.Errorf("param.ccode = %q，期望 86", p["ccode"])
-		}
-		if asString(p["phone"]) != "13800000000" {
-			t.Errorf("param.phone = %q", p["phone"])
-		}
-		if asFloatOrZero(p["expire"]) != 300 {
-			t.Errorf("param.expire = %v，期望 300", p["expire"])
-		}
-		loomyAcctWriteJSON(w, 200, map[string]any{"code": "000000", "data": map[string]any{"msgid": "MID-1"}})
-	})
-	msgid, err := app.loomySendMsgCode(context.Background(), "13800000000")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if msgid != "MID-1" {
-		t.Errorf("msgid = %q", msgid)
-	}
-}
-
-// TestLoomyAcctCheckCodeChain 短信验证：mcode/msgid 正确，userId/loginid 别名可用。
-func TestLoomyAcctCheckCodeChain(t *testing.T) {
-	app := withLoomyAcctServer(t, func(w http.ResponseWriter, r *http.Request) {
-		m := loomyAcctVerifySignedRequest(t, r, "/login/phone/checkCode", true)
-		p := asMap(m["param"])
-		if asString(p["ccode"]) != "86" || asString(p["phone"]) != "13800000000" {
-			t.Errorf("ccode/phone = %q/%q", p["ccode"], p["phone"])
-		}
-		if asString(p["mcode"]) != "123456" || asString(p["msgid"]) != "MID-1" {
-			t.Errorf("mcode/msgid = %q/%q", p["mcode"], p["msgid"])
-		}
-		if asFloatOrZero(p["expire"]) != 1209600 {
-			t.Errorf("param.expire = %v，期望 1209600", p["expire"])
-		}
-		loomyAcctWriteJSON(w, 200, map[string]any{
-			"code": "000000",
-			"data": map[string]any{"session": "SESS-2", "userId": "U-2", "loginid": "13900000000"},
-		})
-	})
-	session, userid, phone, err := app.loomyCheckCode(context.Background(), "13800000000", "123456", "MID-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if session != "SESS-2" || userid != "U-2" || phone != "13900000000" {
-		t.Errorf("session/userid/phone = %q/%q/%q", session, userid, phone)
-	}
-}
-
 // TestLoomyAcctAccountCallReturnsDataNode loomyAccountCall 返回 data 节点。
 func TestLoomyAcctAccountCallReturnsDataNode(t *testing.T) {
 	app := withLoomyAcctServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -642,12 +589,23 @@ func TestLoomyAcctBusinessCodeError(t *testing.T) {
 
 // TestLoomyAcctBusinessCodeErrorCodeAlias errorCode 字段同样生效，message 兜底。
 func TestLoomyAcctBusinessCodeErrorCodeAlias(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	pubB64 := base64.StdEncoding.EncodeToString(der)
 	app := withLoomyAcctServer(t, func(w http.ResponseWriter, r *http.Request) {
-		loomyAcctWriteJSON(w, 200, map[string]any{
-			"errorCode": "200001", "message": "验证码已过期",
-		})
+		switch r.URL.Path {
+		case "/login/account/getPuKey":
+			loomyAcctWriteJSON(w, 200, map[string]any{"code": "000000", "data": map[string]any{"pukey": pubB64, "rcode": "R"}})
+		default:
+			loomyAcctWriteJSON(w, 200, map[string]any{
+				"errorCode": "200001", "message": "验证码已过期",
+			})
+		}
 	})
-	_, err := app.loomySendMsgCode(context.Background(), "13800000000")
+	_, _, _, err = app.loomyLoginByPassword(context.Background(), "u", "p")
 	if err == nil {
 		t.Fatal("errorCode != 000000 必须报错")
 	}
@@ -731,17 +689,6 @@ func TestLoomyAcctNoPukey(t *testing.T) {
 	}
 }
 
-// TestLoomyAcctNoMsgid 发码没返回 msgid → 明确报错。
-func TestLoomyAcctNoMsgid(t *testing.T) {
-	app := withLoomyAcctServer(t, func(w http.ResponseWriter, r *http.Request) {
-		loomyAcctWriteJSON(w, 200, map[string]any{"code": "000000", "data": map[string]any{}})
-	})
-	_, err := app.loomySendMsgCode(context.Background(), "13800000000")
-	if err == nil || !strings.Contains(err.Error(), "msgid") {
-		t.Fatalf("缺 msgid 必须报错，实际：%v", err)
-	}
-}
-
 // TestLoomyAcctSecretNeverLeaks 任何错误文案都不得含 akSecret。
 func TestLoomyAcctSecretNeverLeaks(t *testing.T) {
 	app := withLoomyAcctServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -757,16 +704,3 @@ func TestLoomyAcctSecretNeverLeaks(t *testing.T) {
 	}
 }
 
-// TestLoomyAcctFlatPayload 无 data 节点时用平铺 payload。
-func TestLoomyAcctFlatPayload(t *testing.T) {
-	app := withLoomyAcctServer(t, func(w http.ResponseWriter, r *http.Request) {
-		loomyAcctWriteJSON(w, 200, map[string]any{"code": "000000", "msgid": "MID-FLAT"})
-	})
-	msgid, err := app.loomySendMsgCode(context.Background(), "13800000000")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if msgid != "MID-FLAT" {
-		t.Errorf("msgid = %q，期望 MID-FLAT", msgid)
-	}
-}

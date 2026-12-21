@@ -32,10 +32,8 @@ import (
 /* ================================================================== */
 
 const (
-	loomyAcctPathPuKey     = "/login/account/getPuKey"
-	loomyAcctPathByPwd     = "/login/account/byPwd"
-	loomyAcctPathSendCode  = "/login/phone/sendMsgCode"
-	loomyAcctPathCheckCode = "/login/phone/checkCode"
+	loomyAcctPathPuKey   = "/login/account/getPuKey"
+	loomyAcctPathByPwd   = "/login/account/byPwd"
 
 	loomyAcctCodeOK        = "000000"
 	loomyAcctContentType   = "application/json"
@@ -43,9 +41,7 @@ const (
 	loomyAcctVersion       = "1.0.0"
 	loomyAcctDevID         = "web"
 	loomyAcctUA            = "Loomy|Desktop|Electron|macOS"
-	loomyAcctCountryCode   = "86"
 	loomyAcctSessionExpire = 14 * 24 * 3600 // 1209600
-	loomyAcctCodeExpire    = 300
 	loomyAcctTimeout       = 20 * time.Second
 	loomyAcctClipLen       = 200
 )
@@ -432,38 +428,3 @@ func (a *App) loomyLoginByPassword(ctx context.Context, loginid, password string
 	return loomyAcctExtractSession(loomyAcctDataNode(payload), payload)
 }
 
-// loomySendMsgCode 短信发码 → msgid。
-func (a *App) loomySendMsgCode(ctx context.Context, phone string) (msgid string, err error) {
-	payload, err := a.loomyAcctCallRaw(ctx, loomyAcctPathSendCode, map[string]any{
-		"ccode":  loomyAcctCountryCode,
-		"phone":  phone,
-		"expire": loomyAcctCodeExpire,
-	})
-	if err != nil {
-		return "", err
-	}
-	node := loomyAcctDataNode(payload)
-	msgid = strings.TrimSpace(asString(jget(node, "msgid")))
-	if msgid == "" {
-		return "", &loomyAccountError{
-			Msg:  "sendMsgCode 未返回 msgid：" + truncate(string(mustJSON(payload)), loomyAcctClipLen),
-			Code: "NO_MSGID",
-		}
-	}
-	return msgid, nil
-}
-
-// loomyCheckCode 短信验证 → (session, userid, phone)。
-func (a *App) loomyCheckCode(ctx context.Context, phone, code, msgid string) (session, userid, phoneOut string, err error) {
-	payload, err := a.loomyAcctCallRaw(ctx, loomyAcctPathCheckCode, map[string]any{
-		"ccode":  loomyAcctCountryCode,
-		"phone":  phone,
-		"mcode":  code,
-		"msgid":  msgid,
-		"expire": loomyAcctSessionExpire,
-	})
-	if err != nil {
-		return "", "", "", err
-	}
-	return loomyAcctExtractSession(loomyAcctDataNode(payload), payload)
-}

@@ -6,7 +6,7 @@
 **登录完账号自动进列表，不用再复制回调链接。**
 
 目前内置五个平台：**Trae**（抖音扫码）、**WorkBuddy**（微信扫码）、**Qoder**（官方页面登录）、
-**DuMate**（百度搭子，粘贴 Cookie 登录，无需浏览器插件）、**Loomy**（讯飞，粘贴 session 登录）。
+**DuMate**（百度搭子，粘贴 Cookie 登录，无需浏览器插件）、**Loomy**（讯飞，密码登录为主，Cookie / session 粘贴备用）。
 控制台菜单、定时任务、账号存储全部由平台注册表驱动 —— 想再加一个平台，
 只需要写一个文件、注册一行，见[第七节：扩展一个新平台](#七扩展一个新平台)。
 
@@ -138,26 +138,42 @@ docker run -d --name checkin --restart unless-stopped \
 
 > 备注名优先取百度账号昵称（`bce-login-display-name`），取不到时是 `DuMate-xxxx`。
 
-### Loomy（讯飞，密码 / 验证码登录）
+### Loomy（讯飞，密码登录为主，Cookie / session 粘贴备用）
 
-讯飞 Loomy 的每日赠送走 `https://loomy.xunfei.cn/api/v1` 的积分接口。支持三种登录方式：
+v2 统一走 `https://loomy.xunfei.cn/api/workspace/` 会话协议：**所有账号（含存量 v1 账号）的签到、余额、会话校验都走 v2**。旧 `/api/v1/points/*` 接口已废弃/删除——其中 `daily-check-in` 端点实测不存在（`100001 资源不存在`），`first-login` 与 v2 返回完全相同的内容（v1 只是兼容层），v1 session 在 v2 上直接可用。
 
-1. **手机号 + 密码（推荐）**：账号服务 `account.xfinfr.com` 登录
-   （`getPuKey` → RSA 加密密码 → `byPwd` 换 session）。密码加密后随账号一起落盘，
-   session 失效时**自动重登续期**，无需人工干预。
+**方式一 · 手机号 + 密码（主推，已实测可用）**
+
+1. 在控制台填手机号与密码，点「密码登录」；
+2. 服务端走旧账号服务 `getPuKey` → RSA 加密密码 → `byPwd` 换会话，再用 v2 `auth/me` 只读校验一次，通过才入库；
+3. **密码账号自动续期**：会话失效时会自动用密码重新登录，无需人工干预。
    ⚠️ 账号需先在讯飞账号中心设过密码（客户端内无设密入口）。
-2. **手机号 + 短信验证码**：先点「发送验证码」→ 填验证码登录。
-   **不保存密码、无法自动续期**，约 14 天后需重新登录（账号行会标注）。
-3. **粘贴 session（高级）**：折叠在控制台「高级」里，从客户端或抓包拿 session 粘贴，老流程不变。
 
-登录成功后服务端先用 session **只读查一次积分**（`GET /points/records`），通过才入库。
+**方式二 · 粘贴 Cookie（备用）**
 
-- **签到**：每日赠送走 `POST /points/first-login`；上游表示已领取时按「今日已签」处理，不算失败。
-  写操作**不重试**（超时重试可能重复领取），只读查询可重试一次。
-- **请求头要点**：`Authorization: Bearer <session>` + `token: <session>` + `loomy-version` + `traceparent`。
-- **保活**：只读探活（`GET /points/records`）；密码账号 session 失效时自动重登。
-- **多账号**：按 `userid` 去重，同一账号重复登录只更新，不重复建号。
-- ⚠️ Loomy 属非官方接口使用，仅限个人自用。密码 / session / 密钥在错误文案与日志中统一擦除。
+1. 电脑浏览器打开 `https://loomy.xunfei.cn` 并登录；
+2. `F12` → **Network** → 刷新页面 → 任选一条 `/api/workspace/` 请求 → 复制 `Cookie:` 请求头整段；
+3. 粘贴到控制台点「绑定账号」（粘上即自动绑定）。服务端先按 v2 会话只读验证一次，通过才入库。
+
+**方式三 · 粘贴 session（备用）**
+
+从 Loomy 客户端或抓包拿到 session 字符串粘贴即可，按 v2 会话校验入库。该方式没有密码，会话失效后需重新粘贴。
+
+**方式四 · 手机号短信验证（未实测，可选）**
+
+⚠️ 该方式**未实测**。流程是：填手机号 → 点「获取安全验证链接」→ 在打开的官方验证页完成人机验证 → 控制台自动轮询，短信发出后填 6 位验证码登录。
+
+- 短信登录依赖官方验证页的人机验证（该页可能携带客户端专属 `__Host-loomy_sms_owner` cookie），**普通浏览器可能无法完成**；卡住时请改用密码登录。
+- 前端只持有服务端返回的会话标识（handle），`challengeId` / `claimToken` / `messageId` 均由服务端保存，不下发、不进日志；轮询总时长上限 5 分钟，失败即停。
+
+**签到与会话限制**
+
+- **签到判定**：以服务端结构化状态为准（`dailyCheckIn.status=claimed` 且业务日期为今天），不轻信返回文案；先读 `points-summary` 幂等判定，未签才 `daily-check-in`（写操作不重试），`first-login` 每日最多一次、失败静默。
+- **余额**：`permanent + daily`（来自 `points-summary`）。
+- **v2 会话无自动续期**：Cookie / session 账号的会话过期后需重新登录；密码账号由系统自动用密码续期，不受此限。
+- **签到可能返回需要安全验证**：若服务端要求人机验证 / 设备取证（HTTP 409），自动化无法完成，控制台会给出明确提示；需先在 Loomy 客户端完成一次验证后再重试。
+- **多账号**：按用户 ID 去重，同一账号重复登录只更新会话。
+- ⚠️ Loomy 属非官方接口使用，仅限个人自用。Cookie / session / 密钥在错误文案与日志中统一擦除。
 
 ---
 
@@ -241,6 +257,12 @@ DUMATE_KEEPALIVE_SLOTS=00:05,04:05,08:05,12:05,16:05,20:05   # 逗号分隔；of
 | `KEEPALIVE_DAYS` | 空（关闭） | 连续这么久没签到成功的账号，每天只刷新令牌不签到 |
 | `KEEPALIVE_TIME` | `12:30` | 每天跑保活的时间，配了 `KEEPALIVE_DAYS` 才生效 |
 | `DUMATE_KEEPALIVE_SLOTS` | `00:05,04:05,08:05,12:05,16:05,20:05` | DuMate 专属会话保活时间点（每 4 小时一次）；`off` = 关闭；只影响 DuMate |
+| `LOOMY_API_BASE` | `https://loomy.xunfei.cn` | Loomy v2 workspace 接口基址 |
+| `LOOMY_CLIENT_IDENTITY` | `loomy-desktop/2.0.2` | Loomy v2 客户端身份头 `X-Loomy-Client` |
+| `LOOMY_ACCOUNT_BASE` | `https://account.xfinfr.com` | 旧账号服务基址：密码登录与自动续期使用 |
+| `LOOMY_AK_ID` | 内置公开客户端凭据 | 旧账号服务 AK ID：密码登录与自动续期使用 |
+| `LOOMY_AK_SECRET` | 内置公开客户端凭据 | 旧账号服务 AK Secret：密码登录与自动续期使用 |
+| `LOOMY_APPID` | `GM3LOOMY` | 旧账号服务应用 AppID：密码登录与自动续期使用 |
 | `LOG_REQUESTS` | 空 | 填 `1` 打印每个请求的方法/路径/状态码，排查反代用 |
 | `LOG_DIR` | `<DATA_DIR>/logs` | 日志文件目录（compose 场景即宿主 `./data/logs`） |
 | `LOG_FILE` | 空（开启） | 填 `off` / `0` / `false` / `no` 关掉文件日志，只写容器日志 |
@@ -442,6 +464,10 @@ go build -o checkin . && ADMIN_TOKEN=dev DATA_DIR=./data ./checkin
 | Trae 显示「限流 N 分钟」 | 服务端 9074 限流，已按账号冷却，到点自动重试；0 点前后冷却只有 12 分钟 |
 | Qoder 显示「活动未下发」 | 当天活动还没下发到账号，等下一轮自动重试；不会误标成已签 |
 | Qoder 领取失败 | 看账号行下面的错误原文，一般是活动已过期或令牌失效 |
+| Loomy 短信验证页卡住 / 提示需验证 | 验证页可能缺客户端专属 cookie，普通浏览器未必能完成；改用方式一密码登录 |
+| Loomy 粘贴 Cookie / session 提示无效或已过期 | 会话已失效，重新在浏览器（或客户端）登录后复制最新凭据；不要复制游客态 |
+| Loomy 签到提示需要安全验证 | 服务端要求人机验证 / 设备取证，自动化无法完成；先在 Loomy 客户端完成一次验证再重试 |
+| Loomy 非密码账号突然掉线 | v2 会话无自动续期，Cookie / session 过期后需重新登录；密码账号会自动续期 |
 | 「令牌失效」 | refreshToken 被别处轮换或长期未跑，删掉账号重新登录 |
 | 「缺设备密钥」 | 账号记录异常（极少见），删掉重新扫码 |
 | 定时没跑 | 看日志 `定时签到已启用`；确认 `CRON_SCHEDULE` 是北京时间 `HH:MM` |
@@ -471,6 +497,16 @@ git fetch upstream && git diff upstream/main -- upstream/worker.js
 
 版本号与 git tag 同名，同一条命令可核对：`docker run --rm ghcr.io/kyson-666/workbuddy-daily:v1.0.1` 的启动日志首行会打印 `版本 v1.0.1`。
 
+### v1.1.4（2026-12-21）
+
+**Loomy 全面切到 v2 workspace 协议：修复「每日签到」语义与短信登录失效，新增 Cookie 粘贴登录。**
+
+- **修复短信登录 210105**：本机 Loomy 客户端 2.0.2 已弃用旧账号服务的短信链路（sendMsgCode/checkCode 必然返回 210105）。v1 短信登录已删除并给出明确提示；新版短信走 workspace 挑战链路（sms-challenges → 人机验证页 → sms-code → auth/login）。
+- **修复签到语义**：此前把 first-login（登录奖励）当每日签到、把真正的 daily-check-in 当可选尝试。现在统一走 v2：points-summary 幂等判断 → 未签才 daily-check-in，只认 dailyCheckIn.status=="claimed" && businessDate==今天 才算完成；first-login 每日最多一次、失败静默。余额解析为 permanent + daily。
+- **v2 认证**：token: <session> 头（或 Cookie），X-Loomy-Client: loomy-desktop/2.0.2；不再发 Authorization / loomy-version / macOS UA。旧账号服务（getPuKey / byPwd）保留用于密码登录与自动续期。
+- **登录方式**：控制台 Loomy 卡片改为「密码登录（推荐）/ 粘贴 Cookie（v2）/ 短信挑战（未实测）」，旧版粘贴 session 折叠保留。
+- **错误分类**：401→登录失效；409 FREE_REWARD_VERIFICATION_REQUIRED→提示需安全验证（不判失效、不写今日已签）；429→限流；其余按上游 error + code。脱敏改为按字段/头名上下文擦除。
+- 新增 LOOMY_API_BASE / LOOMY_CLIENT_IDENTITY；旧账号服务变量保留并注明用途。
 ### v1.1.3（2026-12-21）
 
 **Loomy 支持手机号+密码 / 短信验证码登录，密码账号可自动续期。**
@@ -500,49 +536,6 @@ git fetch upstream && git diff upstream/main -- upstream/worker.js
   与 `X-Dumate-Client-Type: desktop`；遇 `410105` 会强制刷新版本号并重试一次。
   **已在真实账号上验证恢复签到。**
 - 平台数 4 → 5；原有 Trae / WorkBuddy / Qoder / DuMate 的实现与测试未改动。
-
-### v1.1.1（2026-12-03）
-
-**修复成长中心「派 Buddy 去X（0 小时后回）」的时长显示。**
-
-- **根因**：上游 `duration_hours` 顶层返回 0（占位值）。上游 Python 的 `or` 把 0 当 falsy，
-  会继续 fallback 到 `location.duration_hours`；Go 侧用 `firstNonEmpty` 把 `"0"` 当成了有效值。
-- **修复**：0 与空串一律视为「没有值」，依次尝试顶层、地点对象、`duration` 字段，
-  最后用 `arrive_at - server_now` 估算；仍取不到时省略时长。
-- **可观测**：取不到时长时会打印 `[growth] 派 Buddy 响应未含时长：data keys=[…]，location keys=[…]`，
-  便于按真实结构继续适配（只打键名，不含字段值）。
-- 顺带修正毫秒时间戳判定：按时间戳量级（而非差值）判断单位，避免 4 小时被算成 4000 小时。
-
-### v1.0.10（2026-12-03）
-
-**修复成长中心「派 Buddy 失败：HTTP 400 invalid request」。**
-
-- **根因**：上游 `location_id` / `record_id` 是数字，v1.0.9 把标识符统一转成了字符串，
-  序列化为 `"location_id":"123"` 后被服务端按类型校验拒绝（`400 invalid request`）。
-- **修复**：按原始 JSON 类型透传——数字仍是数字，字符串仍是字符串。
-  影响范围：v1.0.9 上「领旅行礼物」与「派 Buddy」都可能失败，其余成长中心功能不受影响。
-- **可观测**：派出前日志会打印 `[growth] 派 Buddy：location_id=<值>（<类型>）`，
-  便于确认上游返回的是数字还是字符串。
-
-### v1.0.9（2026-12-03）
-
-**新增 WorkBuddy 成长中心自动领取（默认关闭）；修复调度阻塞、并发读改写与一批健壮性问题。**
-
-- **成长中心**：签到后复用同一次令牌刷新，自动领旅行礼物、每日/等级任务、新手礼包与补偿、
-  活动页奖励、连登兑换，开盲盒与能量盒，最后派 Buddy 旅行。写操作一律不重试，
-  401/403（非业务态）立即终止本轮；**任何失败都不影响签到本身**。
-  开关 `WB_GROWTH_ENABLED`（默认关）、补登 `WB_GROWTH_MAKEUP`（默认关）、
-  单轮预算 `WB_GROWTH_BUDGET_SECONDS`（默认 120，允许 30–600）。
-- **调度修复**：槽位改为异步分派 + 全局运行锁，保活或长任务不再挤掉签到槽；
-  已有任务执行时，手动触发（`/cron`、`/api/run-all`、`/<key>/api/run`）返回 `409`。
-- **并发修复**：账号读-改-写加运行锁，定时与手动触发不再互相覆盖；
-  单账号 panic 隔离为 error，不影响其余账号。
-- **健壮性**：等级任务/活动页领奖失败不再被吞（5xx 计失败、4xx 静默）；
-  `max_open_count=0` 不再强行开盒；补登复用 streak 查询并在补登成功后重查；
-  KV 过期删除加写锁并重读校验；日志清理时区边界修正；Qoder 401 改为类型化错误判断。
-- **安全**：访问日志中的 `token` / `key` 参数值脱敏为 `***`。
-- **部署注意**：手动触发可能返回 409，外部 cron 请视为「稍后重试」；
-  灰度期失败计数可能比旧版高，这是把原先静默丢失的奖励暴露出来，属预期。
 
 > 更早的版本（v1.0.8 及以前）见 [CHANGELOG.md](CHANGELOG.md)。
 

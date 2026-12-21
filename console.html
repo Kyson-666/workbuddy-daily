@@ -390,30 +390,46 @@ function loginCardHTML(p){
     + fallback + extra + '</div>';
 }
 
-/* Loomy：手机号+密码 / 手机号+短信验证码；粘贴 session 折叠进「高级」 */
+/* Loomy v2：密码登录为主推（已实测可用、会话失效自动续期）；粘贴 Cookie / session 为备用；
+   短信挑战（sms2）折叠保留，标注「未实测」。 */
 function loomyLoginCardHTML(p, k){
   return '<div class="card"><div class="card-head"><h2>添加账号 · ' + esc(p.label) + '</h2>'
-    + '<span class="meta" id="mode-' + k + '">手机号登录</span></div>'
-    + '<div class="hint">用讯飞账号的手机号登录。密码登录的账号会在会话失效时自动续期；'
-    + '短信登录的账号不保存密码，约 14 天后需重新登录。</div>'
-    + '<div class="hint" style="margin-top:10px"><b>方式一 · 手机号 + 密码</b></div>'
+    + '<span class="meta" id="mode-' + k + '">密码登录 / 粘贴备用</span></div>'
+
+    + '<div class="hint"><b>方式一 · 手机号 + 密码（主推，已实测可用）</b></div>'
+    + '<div class="hint" style="margin-top:6px">密码登录拿到的会话同时适用于新旧接口；会话失效时会自动用密码重新登录续期，无需人工干预。'
+    + '账号需先在讯飞账号中心设过密码（客户端内无设密入口）。</div>'
     + '<input id="lpwdPhone-' + k + '" placeholder="手机号（11 位）" autocomplete="tel" style="margin-top:8px">'
     + '<input id="lpwdPass-' + k + '" type="password" placeholder="密码" autocomplete="current-password" style="margin-top:8px">'
     + '<div class="row" style="margin-top:8px"><button class="pri" data-loomy-pwd="' + k + '">密码登录</button></div>'
-    + '<div class="hint" style="margin-top:14px"><b>方式二 · 手机号 + 短信验证码</b></div>'
+
+    + '<div class="hint" style="margin-top:14px"><b>方式二 · 粘贴 Cookie（备用）</b></div>'
+    + '<div class="hint" style="margin-top:6px">电脑浏览器打开 <code>https://loomy.xunfei.cn</code> 并登录，'
+    + '<code>F12</code> → <b>Network</b> 面板 → 刷新页面 → 任选一条 <code>/api/workspace/</code> 请求 → '
+    + '复制 <code>Cookie:</code> 请求头整段，粘贴到下面后点「绑定账号」。服务端会先只读验证一次，通过才入库。'
+    + 'Cookie 等同登录态，注意不要截图外传。</div>'
+    + '<input id="lcookie-' + k + '" placeholder="粘贴 Cookie 整行（Cookie: 前缀、多余空白都认）" style="margin-top:8px">'
+    + '<div class="row" style="margin-top:8px"><button data-loomy-cookie="' + k + '">绑定账号</button></div>'
+
+    + '<div class="hint" style="margin-top:14px"><b>方式三 · 粘贴 session（备用）</b></div>'
+    + '<div class="hint" style="margin-top:6px">从 Loomy 客户端或抓包拿到 session 字符串粘贴到下面，按 v2 会话校验入库。'
+    + '这种方式没有密码，会话失效后需重新粘贴。</div>'
+    + '<input id="lsession-' + k + '" placeholder="粘贴 Loomy session 字符串" style="margin-top:8px">'
+    + '<div class="row" style="margin-top:8px"><button data-loomy-session="' + k + '">绑定账号</button></div>'
+
+    + '<details id="fallback-' + k + '" style="margin-top:12px">'
+    + '<summary style="cursor:pointer;color:var(--dim);font-size:12.5px">方式四 · 手机号短信验证（未实测，可选）</summary>'
+    + '<div class="hint" style="margin-top:8px">⚠️ 该方式<b>未实测</b>：短信登录需在官方验证页完成人机验证，普通浏览器可能无法完成；'
+    + '如验证页卡住，请改用方式一密码登录。</div>'
     + '<input id="lsmsPhone-' + k + '" placeholder="手机号（11 位）" autocomplete="tel" style="margin-top:8px">'
-    + '<div class="row" style="margin-top:8px"><button data-loomy-send="' + k + '">发送验证码</button></div>'
-    + '<input id="lsmsCode-' + k + '" placeholder="短信验证码" inputmode="numeric" style="margin-top:8px">'
-    + '<div class="row" style="margin-top:8px"><button class="pri" data-loomy-sms="' + k + '">验证码登录</button></div>'
+    + '<div class="row" style="margin-top:8px"><button data-loomy-challenge="' + k + '">获取安全验证链接</button></div>'
+    + '<div class="hint" id="lsmsLink-' + k + '" style="margin-top:8px"></div>'
+    + '<input id="lsmsCode-' + k + '" placeholder="短信验证码（6 位）" inputmode="numeric" style="margin-top:8px" hidden>'
+    + '<div class="row" style="margin-top:8px"><button class="pri" data-loomy-sms2="' + k + '" hidden>验证码登录</button></div>'
+    + '</details>'
+
     + '<div class="err" id="claimErr-' + k + '"></div>'
-    + '<div class="hint" id="status-' + k + '"></div>'
-    + '<details id="fallback-' + k + '" style="margin-top:10px">'
-    + '<summary style="cursor:pointer;color:var(--dim);font-size:12.5px">高级 · 粘贴 session</summary>'
-    + '<div class="hint" style="margin-top:8px">从 Loomy 客户端或抓包拿到 session 字符串后粘贴到下面，'
-    + '服务端会先用它只读验证一次，通过才入库。这种方式没有密码，会话失效后需重新粘贴。</div>'
-    + '<input id="url-' + k + '" placeholder="粘贴 Loomy session 字符串" style="margin-top:8px">'
-    + '<div class="row" style="margin-top:8px"><button data-claim="' + k + '">绑定账号</button></div>'
-    + '</details></div>';
+    + '<div class="hint" id="status-' + k + '"></div></div>';
 }
 
 /* 不是通过 127.0.0.1 打开控制台时，回调必然落不到容器上，直接把粘贴兜底摊开 */
@@ -704,25 +720,100 @@ function doClaim(k){
     .then(function(){ btn.disabled = false; btn.textContent = '绑定账号'; });
 }
 
-/** Loomy：短信发码，msgid 由前端持有、随 claim 一起提交（服务端不存） */
-var loomyMsgid = {};
-function loomySendCode(k){
-  var btn = document.querySelector('[data-loomy-send="' + k + '"]');
+/* Loomy v2 短信挑战状态机。前端只持有 handle / verificationUrl / expiresAt / pollMs；
+   claimToken / challengeId / messageId 一律由服务端保存，不下发前端。
+   凭据不写 localStorage、不进日志、不进 URL。 */
+var LOOMY_POLL_LIMIT_MS = 5 * 60 * 1000;
+var loomySess = {};
+
+function loomyStop(k){
+  if(timers[k]){ clearInterval(timers[k]); delete timers[k]; }
+  var w = wins[k];
+  if(w && !w.closed){ try { w.close(); } catch(e){} }
+  delete wins[k];
+}
+
+function loomyRenderVerifyLink(k, url){
+  var box = el('lsmsLink-' + k);
+  if(!box) return;
+  if(!url){ box.textContent = ''; return; }
+  box.innerHTML = '新窗口被拦截？<a href="' + esc(url) + '" target="_blank" rel="noopener">点这里打开安全验证页</a>';
+}
+
+function loomyStartChallenge(k){
+  var btn = document.querySelector('[data-loomy-challenge="' + k + '"]');
   if(!btn || btn.disabled) return;
   var phone = (el('lsmsPhone-' + k).value || '').trim();
   setText('claimErr-' + k, '');
   if(!phone){ setText('claimErr-' + k, '请先填写手机号'); return; }
-  btn.disabled = true; btn.textContent = '发送中…';
+  loomyStop(k);
+  btn.disabled = true; btn.textContent = '获取中…';
   api('/' + k + '/api/login/sms', { method:'POST', body: JSON.stringify({ phone: phone }) })
     .then(function(d){
-      loomyMsgid[k] = d.msgid || '';
-      setStatus(k, '验证码已发送，请填写后点「验证码登录」（5 分钟内有效）。');
+      if(!d || !d.handle) throw new Error('服务端未返回登录会话标识');
+      var sess = loomySess[k] = {
+        handle: d.handle,
+        verificationUrl: d.verificationUrl || '',
+        expiresAt: Number(d.expiresAt) || 0,
+        pollMs: Math.max(1000, Number(d.pollMs) || 2000),
+        startedAt: Date.now(),
+        phase: 'verifying'
+      };
+      var win = window.open('about:blank', k + '-verify', 'width=640,height=880');
+      if(win && !win.closed && sess.verificationUrl){
+        try { win.location.href = sess.verificationUrl; wins[k] = win; } catch(e){}
+      }
+      loomyRenderVerifyLink(k, sess.verificationUrl);
+      setStatus(k, '已生成安全验证链接。请在打开的页面完成人机验证，完成后本页面会自动等待短信验证码，无需手动刷新。');
+      timers[k] = setInterval(function(){ loomyPoll(k); }, sess.pollMs);
     })
-    .catch(function(e){ setText('claimErr-' + k, String(e.message || e)); })
-    .then(function(){ btn.disabled = false; btn.textContent = '发送验证码'; });
+    .catch(function(e){
+      loomySess[k] = null;
+      setText('claimErr-' + k, String(e.message || e));
+    })
+    .then(function(){ btn.disabled = false; btn.textContent = '重新获取链接'; });
 }
 
-/** Loomy：把登录 JSON 交给 /login/claim（沿用现有 claim 通道） */
+function loomyPoll(k){
+  var sess = loomySess[k];
+  if(!sess) return;
+  if(Date.now() - sess.startedAt > LOOMY_POLL_LIMIT_MS){
+    loomyStop(k); sess.phase = 'failed';
+    setStatus(k, '等待验证超时（5 分钟），请重新点「获取安全验证链接」。');
+    return;
+  }
+  if(sess.expiresAt && Date.now() > sess.expiresAt){
+    loomyStop(k); sess.phase = 'failed';
+    setStatus(k, '安全验证链接已过期，请重新获取。');
+    return;
+  }
+  api('/' + k + '/api/login/sms', { method:'POST', body: JSON.stringify({ handle: sess.handle }) })
+    .then(function(d){
+      if(!d || !d.ok){
+        loomyStop(k); sess.phase = 'failed';
+        setStatus(k, '登录失败：' + ((d && d.error) || '未知错误'));
+        return;
+      }
+      if(d.status === 'pending'){ return; }
+      if(d.status === 'code_sent'){
+        loomyStop(k); sess.phase = 'code_sent';
+        var codeIn = el('lsmsCode-' + k);
+        var codeBtn = document.querySelector('[data-loomy-sms2="' + k + '"]');
+        if(codeIn) codeIn.hidden = false;
+        if(codeBtn) codeBtn.hidden = false;
+        setStatus(k, '短信已发送，请填写收到的 6 位验证码，然后点「验证码登录」。');
+        return;
+      }
+      loomyStop(k); sess.phase = 'failed';
+      setStatus(k, '登录未完成：' + (d.error || d.status || '未知状态'));
+    })
+    .catch(function(e){
+      loomyStop(k); sess.phase = 'failed';
+      setStatus(k, String(e.message || e));
+    });
+}
+
+/** Loomy：把登录 JSON 交给 /login/claim（沿用现有 claim 通道，text 为 JSON 字符串） */
 function loomyClaim(k, payload, btn){
   if(btn && btn.disabled) return;
   setText('claimErr-' + k, '');
@@ -730,15 +821,25 @@ function loomyClaim(k, payload, btn){
   if(btn){ btn.disabled = true; btn.textContent = '登录中…'; }
   api('/' + k + '/api/login/claim', { method:'POST', body: JSON.stringify({ text: JSON.stringify(payload) }) })
     .then(function(d){
-      stopPoll(k);
+      loomyStop(k);
+      loomySess[k] = null;
       setStatus(k, '登录成功，已保存为「' + (d.label || '') + '」');
-      var p1 = el('lpwdPass-' + k); if(p1) p1.value = '';
       var c1 = el('lsmsCode-' + k); if(c1) c1.value = '';
-      delete loomyMsgid[k];
+      var p1 = el('lpwdPass-' + k); if(p1) p1.value = '';
+      var s1 = el('lsession-' + k); if(s1) s1.value = '';
+      var c0 = el('lcookie-' + k); if(c0) c0.value = '';
       return load(k);
     })
     .catch(function(e){ setText('claimErr-' + k, String(e.message || e)); })
     .then(function(){ if(btn){ btn.disabled = false; btn.textContent = old; } });
+}
+
+function loomyCookieLogin(k){
+  var btn = document.querySelector('[data-loomy-cookie="' + k + '"]');
+  if(!btn || btn.disabled) return;
+  var cookie = (el('lcookie-' + k).value || '').trim();
+  if(!cookie){ setText('claimErr-' + k, '请先粘贴 Cookie'); return; }
+  loomyClaim(k, { mode:'cookie', cookie: cookie }, btn);
 }
 
 function loomyPwdLogin(k){
@@ -751,16 +852,22 @@ function loomyPwdLogin(k){
   loomyClaim(k, { mode:'password', phone: phone, password: pass }, btn);
 }
 
-function loomySmsLogin(k){
-  var btn = document.querySelector('[data-loomy-sms="' + k + '"]');
+function loomySessionLogin(k){
+  var btn = document.querySelector('[data-loomy-session="' + k + '"]');
   if(!btn || btn.disabled) return;
-  var phone = (el('lsmsPhone-' + k).value || '').trim();
+  var session = (el('lsession-' + k).value || '').trim();
+  if(!session){ setText('claimErr-' + k, '请先粘贴 session 字符串'); return; }
+  loomyClaim(k, { mode:'session', session: session }, btn);
+}
+
+function loomySms2Login(k){
+  var sess = loomySess[k];
+  var btn = document.querySelector('[data-loomy-sms2="' + k + '"]');
+  if(!btn || btn.disabled) return;
   var code = (el('lsmsCode-' + k).value || '').trim();
-  var msgid = loomyMsgid[k] || '';
-  if(!phone){ setText('claimErr-' + k, '请先填写手机号'); return; }
+  if(!sess || !sess.handle){ setText('claimErr-' + k, '请先点「获取安全验证链接」'); return; }
   if(!code){ setText('claimErr-' + k, '请先填写短信验证码'); return; }
-  if(!msgid){ setText('claimErr-' + k, '请先点「发送验证码」'); return; }
-  loomyClaim(k, { mode:'sms', phone: phone, code: code, msgid: msgid }, btn);
+  loomyClaim(k, { mode:'sms2', handle: sess.handle, code: code }, btn);
 }
 
 /* ---------------- 事件委托：所有按钮都是数据驱动生成的 ---------------- */
@@ -790,11 +897,17 @@ document.addEventListener('click', function(ev){
   var lpwd = t.closest ? t.closest('[data-loomy-pwd]') : null;
   if(lpwd){ loomyPwdLogin(lpwd.dataset.loomyPwd); return; }
 
-  var lsend = t.closest ? t.closest('[data-loomy-send]') : null;
-  if(lsend){ loomySendCode(lsend.dataset.loomySend); return; }
+  var lsession = t.closest ? t.closest('[data-loomy-session]') : null;
+  if(lsession){ loomySessionLogin(lsession.dataset.loomySession); return; }
 
-  var lsms = t.closest ? t.closest('[data-loomy-sms]') : null;
-  if(lsms){ loomySmsLogin(lsms.dataset.loomySms); return; }
+  var lcookie = t.closest ? t.closest('[data-loomy-cookie]') : null;
+  if(lcookie){ loomyCookieLogin(lcookie.dataset.loomyCookie); return; }
+
+  var lchallenge = t.closest ? t.closest('[data-loomy-challenge]') : null;
+  if(lchallenge){ loomyStartChallenge(lchallenge.dataset.loomyChallenge); return; }
+
+  var lsms2 = t.closest ? t.closest('[data-loomy-sms2]') : null;
+  if(lsms2){ loomySms2Login(lsms2.dataset.loomySms2); return; }
 
   var run = t.closest ? t.closest('[data-run]') : null;
   if(run){ runOne(run.dataset.run); return; }
@@ -819,6 +932,17 @@ document.addEventListener('paste', function(ev){
   if(!inp || !inp.id || inp.id.indexOf('url-') !== 0) return;
   var k = inp.id.slice(4);
   setTimeout(function(){ if(inp.value.trim()) doClaim(k); }, 0);
+});
+
+/* Loomy：粘贴 Cookie / session 后直接走对应登录方式（与通用粘贴兜底互不影响） */
+document.addEventListener('paste', function(ev){
+  var inp = ev.target;
+  if(!inp || !inp.id) return;
+  var k = null, handler = null;
+  if(inp.id.indexOf('lcookie-') === 0){ k = inp.id.slice(8); handler = loomyCookieLogin; }
+  else if(inp.id.indexOf('lsession-') === 0){ k = inp.id.slice(9); handler = loomySessionLogin; }
+  if(!k) return;
+  setTimeout(function(){ if(inp.value.trim()) handler(k); }, 0);
 });
 
 /* 回调页若能通知回来（同源开窗），立刻刷新列表 */
