@@ -138,22 +138,26 @@ docker run -d --name checkin --restart unless-stopped \
 
 > 备注名优先取百度账号昵称（`bce-login-display-name`），取不到时是 `DuMate-xxxx`。
 
-### Loomy（讯飞，粘贴 session 登录）
+### Loomy（讯飞，密码 / 验证码登录）
 
-讯飞 Loomy 的每日赠送走 `https://loomy.xunfei.cn/api/v1` 的积分接口，登录态是一个 **session**
-（有效期 14 天），没有可自动化的授权页，所以登录方式是**粘贴 session**：
+讯飞 Loomy 的每日赠送走 `https://loomy.xunfei.cn/api/v1` 的积分接口。支持三种登录方式：
 
-1. 点 **「添加账号」** 创建登录会话（30 分钟内有效）；
-2. 从 Loomy 客户端或抓包拿到 `session` 字符串（客户端请求头 `Authorization: Bearer <session>` 里那一段）；
-3. 回控制台粘贴 → 点 **「绑定账号」**。服务端先用它**只读查一次积分**（`GET /points/records`），
-   通过才入库；无效会立刻告诉你原因。
+1. **手机号 + 密码（推荐）**：账号服务 `account.xfinfr.com` 登录
+   （`getPuKey` → RSA 加密密码 → `byPwd` 换 session）。密码加密后随账号一起落盘，
+   session 失效时**自动重登续期**，无需人工干预。
+   ⚠️ 账号需先在讯飞账号中心设过密码（客户端内无设密入口）。
+2. **手机号 + 短信验证码**：先点「发送验证码」→ 填验证码登录。
+   **不保存密码、无法自动续期**，约 14 天后需重新登录（账号行会标注）。
+3. **粘贴 session（高级）**：折叠在控制台「高级」里，从客户端或抓包拿 session 粘贴，老流程不变。
+
+登录成功后服务端先用 session **只读查一次积分**（`GET /points/records`），通过才入库。
 
 - **签到**：每日赠送走 `POST /points/first-login`；上游表示已领取时按「今日已签」处理，不算失败。
   写操作**不重试**（超时重试可能重复领取），只读查询可重试一次。
 - **请求头要点**：`Authorization: Bearer <session>` + `token: <session>` + `loomy-version` + `traceparent`。
-- **保活**：只做只读探活（`GET /points/records`），不发任何写请求。
-- **多账号**：按 `userid` 去重，同一 session 重复粘贴只更新，不重复建号。
-- ⚠️ Loomy 属非官方接口使用，仅限个人自用。**session 14 天过期后需重新粘贴**。
+- **保活**：只读探活（`GET /points/records`）；密码账号 session 失效时自动重登。
+- **多账号**：按 `userid` 去重，同一账号重复登录只更新，不重复建号。
+- ⚠️ Loomy 属非官方接口使用，仅限个人自用。密码 / session / 密钥在错误文案与日志中统一擦除。
 
 ---
 
@@ -466,6 +470,21 @@ git fetch upstream && git diff upstream/main -- upstream/worker.js
 ## 版本历史
 
 版本号与 git tag 同名，同一条命令可核对：`docker run --rm ghcr.io/kyson-666/workbuddy-daily:v1.0.1` 的启动日志首行会打印 `版本 v1.0.1`。
+
+### v1.1.3（2026-12-21）
+
+**Loomy 支持手机号+密码 / 短信验证码登录，密码账号可自动续期。**
+
+- **账号服务协议层**：9 行 HMAC-SHA1 签名、RSA-PKCS1v15 密码加密、
+  `getPuKey` / `byPwd` / `sendMsgCode` / `checkCode` 四接口。签名与官方客户端实现
+  **逐字节比对通过**（覆盖 `!'()*`、中文、尾部斜杠、空 body、空 query 等边界）。
+- 控制台 Loomy 卡片提供「手机号+密码」与「短信验证码」两种方式，粘贴 session 折叠进「高级」，
+  老流程不变。新增 `POST /loomy/api/login/sms` 发码端点（注册表可选接口 `loginCodeSender`，
+  未实现的平台返回 404）。
+- **密码账号自动续期**：密码加密后存进账号，session 失效（`100002` / 401 / 403）时自动重登换 session。
+  短信账号不存密码，约 14 天后需重新登录（账号行会标注）。
+- 密码 / session / 密钥在错误文案与日志中统一擦除；`Account` 既有 JSON tag 未改动。
+- 平台注册表与签到逻辑未改动；原有 4 平台与粘贴 session 流程不受影响。
 
 ### v1.1.2（2026-12-21）
 

@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -335,6 +337,135 @@ func (a *App) loomyPut(acct *Account) error         { return a.storeOf("loomy").
 func (a *App) loomyAppend(acct *Account) error      { return a.storeOf("loomy").Append(acct) }
 
 /* ------------------------------------------------------------------ */
+/* 敏感串脱敏：密码 / session / akSecret 绝不进日志、错误文案与接口响应     */
+/* ------------------------------------------------------------------ */
+
+// loomyOpaqueRunRe 匹配「长得像凭据」的连续串（≥20 位字母数字下划线连字符）。
+// 账号服务报错里若回显了 session / 签名之类，我们并不知道它的具体值，
+// 只能按形态整段抹掉，宁可误伤也不外泄。
+var loomyOpaqueRunRe = regexp.MustCompile(`[A-Za-z0-9_\-]{20,}`)
+
+// loomyRedact 把已知敏感串从文案里抹掉（*** 替换），再把长串凭据形态一并擦掉。
+// akSecret 一律参与擦除：账号服务层的错误文案理论上不该带它，这里兜死。
+func loomyRedact(s string, secrets ...string) string {
+	out := s
+	for _, sec := range secrets {
+		sec = strings.TrimSpace(sec)
+		if sec == "" {
+			continue
+		}
+		out = strings.ReplaceAll(out, sec, "***")
+	}
+	if k := strings.TrimSpace(loomyAccountAKSecret); k != "" {
+		out = strings.ReplaceAll(out, k, "***")
+	}
+	return loomyOpaqueRunRe.ReplaceAllString(out, "***")
+}
+
+// loomyRedactErr 返回擦除敏感串后的错误；errLoomyTokenDead 语义必须保住，
+// 所以命中它时用 %w 重新包一层，errors.Is 依旧成立。
+func loomyRedactErr(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	msg := loomyRedact(err.Error(), secrets...)
+	if msg == err.Error() {
+		return err
+	}
+	if errors.Is(err, errLoomyTokenDead) {
+		return fmt.Errorf("%w（%s）", errLoomyTokenDead, msg)
+	}
+	return errors.New(msg)
+}
+
+// loomyNormalizePhone 归一化手机号：去空白与分隔符，剥掉 +86 / 86 前缀。
+func loomyNormalizePhone(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	out := b.String()
+	if len(out) > 11 && strings.HasPrefix(out, "86") {
+		out = out[2:]
+	}
+	return out
+}
+
+/* ------------------------------------------------------------------ */
+/* 账号里存的续期凭据（密码随账号密文 AES-256-GCM 落盘）                  */
+/* ------------------------------------------------------------------ */
+
+func (a *App) loomyStoredPassword(acct *Account) string {
+	if acct == nil {
+		return ""
+	}
+	s, _ := acct.Ext["password"].(string)
+	return s
+}
+
+func (a *App) loomyStoredPhone(acct *Account) string {
+	if acct == nil {
+		return ""
+	}
+	s, _ := acct.Ext["phone"].(string)
+	return strings.TrimSpace(s)
+}
+
+func (a *App) loomyLoginMode(acct *Account) string {
+	if acct == nil {
+		return ""
+	}
+	s, _ := acct.Ext["loginMode"].(string)
+	return s
+}
+
+// loomyModeNote 短信登录的账号存不了密码，失效后只能人工重登，列表里必须写明。
+func loomyModeNote(acct *Account) string {
+	if acct != nil && acct.Ext != nil {
+		if s, _ := acct.Ext["loginMode"].(string); s == "sms" {
+			return "短信登录账号：无法自动续期，约 14 天后需重新登录"
+		}
+	}
+	return ""
+}
+
+// loomyTryRelogin 用账号里存的密码重新登录换新 session，成功后落盘。
+// 账号没存密码（短信 / 粘贴 session）时直接返回错误，绝不编造。
+func (a *App) loomyTryRelogin(ctx context.Context, acct *Account) (string, error) {
+	pwd := a.loomyStoredPassword(acct)
+	phone := a.loomyStoredPhone(acct)
+	if pwd == "" || phone == "" {
+		return "", errors.New("账号未保存密码，无法自动续期")
+	}
+	session, userid, phoneOut, err := a.loomyLoginByPassword(ctx, phone, pwd)
+	if err != nil {
+		return "", loomyRedactErr(fmt.Errorf("密码自动续期失败：%w", err), pwd)
+	}
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return "", errors.New("密码自动续期失败：账号服务未返回 session")
+	}
+	if acct.Ext == nil {
+		acct.Ext = map[string]any{}
+	}
+	a.loomySaveSession(acct, session)
+	if userid != "" {
+		acct.Ext["accountId"] = userid
+	}
+	if phoneOut != "" {
+		acct.Ext["phone"] = phoneOut
+	}
+	acct.Ext["reloginAt"] = time.Now().UnixMilli()
+	if err := a.loomyPut(acct); err != nil {
+		return "", err
+	}
+	logf("   · Loomy %s 会话失效，已用密码自动续期", loomyMask(session))
+	return session, nil
+}
+
+/* ------------------------------------------------------------------ */
 /* 单账号签到流程                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -359,8 +490,17 @@ func (a *App) loomySigninOne(ctx context.Context, acct *Account, force bool) sig
 		return signinResult{ID: base.ID, Label: base.Label, State: "token_dead", Msg: acct.LastMsg}
 	}
 
-	// 3) GET points/records（只读）：既取余额，也作为会话有效性判据
+	// 3) GET points/records（只读）：既取余额，也作为会话有效性判据。
+	//    登录失效且账号存有密码 → 先自动重登换新 session，再继续原流程。
 	balance, err := a.loomyPointsRecords(ctx, session)
+	if err != nil && isLoomyTokenDead(err) && a.loomyStoredPassword(acct) != "" {
+		if newSess, rerr := a.loomyTryRelogin(ctx, acct); rerr == nil {
+			session = newSess
+			balance, err = a.loomyPointsRecords(ctx, session)
+		} else {
+			logf("   ! Loomy %s 自动续期未成功: %s", loomyMask(session), rerr.Error())
+		}
+	}
 	acct.LastRun = now
 	if err != nil {
 		state := "error"
@@ -376,8 +516,16 @@ func (a *App) loomySigninOne(ctx context.Context, acct *Account, force bool) sig
 		acct.Credits = balance
 	}
 
-	// 4) POST points/first-login（写操作，不重试）
+	// 4) POST points/first-login（写操作，不重试；仅在登录失效时先重登再试一次）
 	flState, flErr := a.loomyFirstLogin(ctx, session)
+	if flErr != nil && isLoomyTokenDead(flErr) && a.loomyStoredPassword(acct) != "" {
+		if newSess, rerr := a.loomyTryRelogin(ctx, acct); rerr == nil {
+			session = newSess
+			flState, flErr = a.loomyFirstLogin(ctx, session)
+		} else {
+			logf("   ! Loomy %s 自动续期未成功: %s", loomyMask(session), rerr.Error())
+		}
+	}
 	if flErr != nil {
 		state := "error"
 		if isLoomyTokenDead(flErr) {
@@ -429,8 +577,22 @@ type loomyLoginSession struct {
 	CreatedAt int64  `json:"createdAt"`
 }
 
-// loomyPersist 用验证过的 session 建号入库。同一身份重复绑定只更新。
+// loomyCred 描述这次登录带来的续期凭据。
+// 密码只有密码登录才有；短信 / 粘贴 session 的账号 password 为空，永远无法自动续期。
+type loomyCred struct {
+	Mode     string // password / sms / paste
+	Phone    string
+	Password string
+}
+
+// loomyPersist 用验证过的 session 建号入库。同一身份重复绑定只更新（粘贴 session 老行为）。
 func (a *App) loomyPersist(ctx context.Context, session, userID string) (*Account, error) {
+	return a.loomyPersistWith(ctx, session, userID, loomyCred{Mode: "paste"})
+}
+
+// loomyPersistWith 先只读验证 session，再按身份幂等入库/更新。
+// 验证失败一律不入库；密码只写进 Account.Ext（随账号密文落盘），绝不进日志与响应。
+func (a *App) loomyPersistWith(ctx context.Context, session, userID string, cred loomyCred) (*Account, error) {
 	session = strings.TrimSpace(session)
 	if session == "" {
 		return nil, errors.New("Loomy 会话为空：请粘贴从 Loomy 客户端或抓包获得的 session 字符串")
@@ -438,12 +600,12 @@ func (a *App) loomyPersist(ctx context.Context, session, userID string) (*Accoun
 	// 只读验证：points/records 能过登录关，session 才算有效；验证失败不入库
 	balance, err := a.loomyPointsRecords(ctx, session)
 	if err != nil {
-		return nil, fmt.Errorf("会话验证失败: %w", err)
+		return nil, loomyRedactErr(fmt.Errorf("会话验证失败: %w", err), session, cred.Password)
 	}
 	identity := loomyIdentityOf(session, userID)
 	now := time.Now().UnixMilli()
 
-	// 同账号幂等：身份相同则更新既有账号（重复粘贴同一账号的 session）
+	// 同账号幂等：身份相同则更新既有账号（重复绑定同一账号）
 	if identity != "" {
 		st := a.storeOf("loomy")
 		if list, lerr := st.ListMeta(); lerr == nil {
@@ -455,10 +617,11 @@ func (a *App) loomyPersist(ctx context.Context, session, userID string) (*Accoun
 				if asString(existing.Ext["accountId"]) == identity {
 					a.loomySaveSession(existing, session)
 					existing.LastState = "new"
-					existing.LastMsg = "会话已更新"
+					existing.LastMsg = loomyUpdateMsg(cred)
 					if balance != nil {
 						existing.Credits = balance
 					}
+					loomyApplyCred(existing, cred)
 					_ = st.Put(existing)
 					return existing, nil
 				}
@@ -473,7 +636,7 @@ func (a *App) loomyPersist(ctx context.Context, session, userID string) (*Accoun
 		Label:     label,
 		CreatedAt: now,
 		LastState: "new",
-		LastMsg:   "会话已绑定，尚未运行",
+		LastMsg:   loomyBindMsg(cred),
 		Ext: map[string]any{
 			"session":   session,
 			"accountId": identity,
@@ -482,10 +645,56 @@ func (a *App) loomyPersist(ctx context.Context, session, userID string) (*Accoun
 	if balance != nil {
 		acct.Credits = balance
 	}
+	loomyApplyCred(acct, cred)
 	if err := a.loomyAppend(acct); err != nil {
 		return nil, err
 	}
 	return acct, nil
+}
+
+// loomyBindMsg 绑定成功后的状态文案：短信账号必须写明无法自动续期。
+func loomyBindMsg(cred loomyCred) string {
+	switch cred.Mode {
+	case "password":
+		return "密码登录已绑定，尚未运行（会话失效会自动续期）"
+	case "sms":
+		return "短信登录已绑定，尚未运行（无法自动续期，约 14 天后需重新登录）"
+	default:
+		return "会话已绑定，尚未运行"
+	}
+}
+
+// loomyUpdateMsg 重复绑定（同一身份）时的文案；粘贴 session 保持原有「会话已更新」。
+func loomyUpdateMsg(cred loomyCred) string {
+	switch cred.Mode {
+	case "password":
+		return "密码登录已更新（会话失效会自动续期）"
+	case "sms":
+		return "短信登录已更新（无法自动续期，约 14 天后需重新登录）"
+	default:
+		return "会话已更新"
+	}
+}
+
+// loomyApplyCred 把登录方式与续期凭据写进 Ext。
+// 粘贴 session（Mode=="paste"）保持既有行为，一个键都不动。
+func loomyApplyCred(acct *Account, cred loomyCred) {
+	if acct == nil || cred.Mode == "" || cred.Mode == "paste" {
+		return
+	}
+	if acct.Ext == nil {
+		acct.Ext = map[string]any{}
+	}
+	acct.Ext["loginMode"] = cred.Mode
+	if cred.Phone != "" {
+		acct.Ext["phone"] = cred.Phone
+	}
+	if cred.Mode == "password" && cred.Password != "" {
+		acct.Ext["password"] = cred.Password
+	} else {
+		// 短信登录：绝不存密码（也无法自动续期）
+		delete(acct.Ext, "password")
+	}
 }
 
 /* ================================================================== */
@@ -506,6 +715,18 @@ func (p *loomyPlatform) Metrics() []Metric {
 }
 
 func (p *loomyPlatform) Describe(acct *Account, v viewCtx) (string, string, string) {
+	tag, tone, msg := p.describeBase(acct, v)
+	if note := loomyModeNote(acct); note != "" {
+		if msg == "" {
+			msg = note
+		} else {
+			msg = msg + "（" + note + "）"
+		}
+	}
+	return tag, tone, msg
+}
+
+func (p *loomyPlatform) describeBase(acct *Account, v viewCtx) (string, string, string) {
 	switch {
 	case v.SignedToday:
 		if acct.LastState == "checked" {
@@ -544,16 +765,75 @@ func (p *loomyPlatform) PollLogin(ctx context.Context, a *App, id string) (Login
 	return LoginPoll{Status: orDefault(sess.Status, "pending"), ID: sess.AccountID, Label: sess.Label, Error: sess.Error}, nil
 }
 
-// CompleteLogin 控制台粘贴绑定落点：LoginInput.Text 是 session 字符串。
-// 先只读验证，验证失败则不入库；成功/失败都写回会话，控制台轮询立刻可见。
+// loomyClaim 是 /login/claim 的 text 字段承载的 JSON（前端提交）。
+// mode 缺省且文本不是 JSON 时，按老行为当作粘贴的 session 字符串。
+type loomyClaim struct {
+	Mode     string `json:"mode"`
+	Phone    string `json:"phone"`
+	Password string `json:"password"`
+	Code     string `json:"code"`
+	MsgID    string `json:"msgid"`
+	Session  string `json:"session"`
+}
+
+// loomyParseClaim 解析 claim 文本。返回 (claim, 是否按 JSON 解析成功)。
+// 非 JSON 文本一律退化成「粘贴 session」，老行为完全不变。
+func loomyParseClaim(text string) (loomyClaim, bool) {
+	t := strings.TrimSpace(text)
+	if !strings.HasPrefix(t, "{") {
+		return loomyClaim{Mode: "session", Session: t}, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(t), &m); err != nil {
+		return loomyClaim{Mode: "session", Session: t}, false
+	}
+	c := loomyClaim{
+		Mode:     strings.ToLower(strings.TrimSpace(asString(jget(m, "mode")))),
+		Phone:    strings.TrimSpace(asString(jget(m, "phone"))),
+		Password: asString(jget(m, "password")),
+		Code:     strings.TrimSpace(asString(jget(m, "code"))),
+		MsgID:    strings.TrimSpace(firstNonEmpty(asString(jget(m, "msgid")), asString(jget(m, "msgId")))),
+		Session:  strings.TrimSpace(asString(jget(m, "session"))),
+	}
+	if c.Mode == "" {
+		c.Mode = "session"
+	}
+	return c, true
+}
+
+// CompleteLogin 登录落点：claim 的 text 支持三种模式
+//   - {"mode":"password","phone":"…","password":"…"}
+//   - {"mode":"sms","phone":"…","code":"…","msgid":"…"}
+//   - {"mode":"session","session":"…"} 或直接粘贴 session 字符串（老行为）
+//
+// 任何一步失败都不入库；密码绝不出现在错误文案里。
 func (p *loomyPlatform) CompleteLogin(ctx context.Context, a *App, id string, in LoginInput) (*LoginOutcome, error) {
-	session := strings.TrimSpace(firstNonEmpty(in.Text, in.URL))
-	if session == "" {
+	text := strings.TrimSpace(firstNonEmpty(in.Text, in.URL))
+	if text == "" {
 		err := errors.New("Loomy 会话为空：请粘贴 Loomy 客户端的 session 字符串")
 		a.markLoomyLoginError(id, err)
 		return nil, err
 	}
-	acct, err := a.loomyPersist(ctx, session, "")
+	claim, _ := loomyParseClaim(text)
+
+	var (
+		acct *Account
+		err  error
+		via  string
+	)
+	switch claim.Mode {
+	case "password":
+		via = "password"
+		acct, err = a.loomyClaimByPassword(ctx, claim)
+	case "sms":
+		via = "sms"
+		acct, err = a.loomyClaimBySMS(ctx, claim)
+	case "session":
+		via = "paste"
+		acct, err = a.loomyPersist(ctx, claim.Session, "")
+	default:
+		err = fmt.Errorf("不支持的登录方式：%s", claim.Mode)
+	}
 	if err != nil {
 		a.markLoomyLoginError(id, err)
 		return nil, err
@@ -568,7 +848,63 @@ func (p *loomyPlatform) CompleteLogin(ctx context.Context, a *App, id string, in
 			_ = a.storeOf("loomy").PutSession(id, &sess, time.Minute)
 		}
 	}
-	return &LoginOutcome{ID: acct.ID, Label: acct.Label, Via: "paste"}, nil
+	return &LoginOutcome{ID: acct.ID, Label: acct.Label, Via: via}, nil
+}
+
+// loomyClaimByPassword 密码登录：账号服务换 session → 只读验证 → 入库（密码存 Ext）。
+func (a *App) loomyClaimByPassword(ctx context.Context, c loomyClaim) (*Account, error) {
+	phone := loomyNormalizePhone(c.Phone)
+	if phone == "" {
+		return nil, errors.New("请填写手机号")
+	}
+	if c.Password == "" {
+		return nil, errors.New("请填写密码")
+	}
+	session, userid, phoneOut, err := a.loomyLoginByPassword(ctx, phone, c.Password)
+	if err != nil {
+		return nil, loomyRedactErr(fmt.Errorf("密码登录失败：%w", err), c.Password, session)
+	}
+	return a.loomyPersistWith(ctx, session, userid, loomyCred{
+		Mode:     "password",
+		Phone:    firstNonEmpty(strings.TrimSpace(phoneOut), phone),
+		Password: c.Password,
+	})
+}
+
+// loomyClaimBySMS 短信登录：checkCode 换 session → 只读验证 → 入库（不存密码）。
+func (a *App) loomyClaimBySMS(ctx context.Context, c loomyClaim) (*Account, error) {
+	phone := loomyNormalizePhone(c.Phone)
+	if phone == "" {
+		return nil, errors.New("请填写手机号")
+	}
+	if c.Code == "" {
+		return nil, errors.New("请填写短信验证码")
+	}
+	if c.MsgID == "" {
+		return nil, errors.New("缺少 msgid：请先点「发送验证码」")
+	}
+	session, userid, phoneOut, err := a.loomyCheckCode(ctx, phone, c.Code, c.MsgID)
+	if err != nil {
+		return nil, loomyRedactErr(fmt.Errorf("短信登录失败：%w", err), session)
+	}
+	return a.loomyPersistWith(ctx, session, userid, loomyCred{
+		Mode:  "sms",
+		Phone: firstNonEmpty(strings.TrimSpace(phoneOut), phone),
+	})
+}
+
+// SendLoginCode 短信发码（POST /<key>/api/login/sms）。
+// msgid 由前端持有、随 claim 一起提交，服务端不存。
+func (p *loomyPlatform) SendLoginCode(ctx context.Context, a *App, body map[string]any) (map[string]any, error) {
+	phone := loomyNormalizePhone(asString(body["phone"]))
+	if phone == "" {
+		return nil, errors.New("请填写手机号")
+	}
+	msgid, err := a.loomySendMsgCode(ctx, phone)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "msgid": msgid}, nil
 }
 
 // markLoomyLoginError 把失败原因写回登录会话（控制台轮询立刻可见）。
@@ -600,12 +936,23 @@ func (p *loomyPlatform) Signin(ctx context.Context, a *App, acct *Account, force
 }
 
 // Keepalive 只读探活：GET 一次 points/records，登录态过得了就算活着。
+// 会话失效且账号存有密码 → 自动用密码重登换新 session，再探一次。
 func (p *loomyPlatform) Keepalive(ctx context.Context, a *App, acct *Account) error {
 	session := a.loomySessionOf(acct)
 	if session == "" {
 		return errLoomyTokenDead
 	}
-	if _, err := a.loomyPointsRecords(ctx, session); err != nil {
+	_, err := a.loomyPointsRecords(ctx, session)
+	if err != nil && isLoomyTokenDead(err) && a.loomyStoredPassword(acct) != "" {
+		newSess, rerr := a.loomyTryRelogin(ctx, acct)
+		if rerr != nil {
+			logf("   ! Loomy %s 自动续期未成功: %s", loomyMask(session), rerr.Error())
+		} else {
+			session = newSess
+			_, err = a.loomyPointsRecords(ctx, session)
+		}
+	}
+	if err != nil {
 		if isLoomyTokenDead(err) {
 			acct.LastState = "token_dead"
 			acct.LastMsg = err.Error()

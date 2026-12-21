@@ -208,6 +208,11 @@ type keepaliver interface {
 	Keepalive(ctx context.Context, a *App, acct *Account) error
 }
 
+// loginCodeSender 由「需要先发短信验证码」的登录流程实现（目前只有 Loomy）。
+type loginCodeSender interface {
+	SendLoginCode(ctx context.Context, a *App, body map[string]any) (map[string]any, error)
+}
+
 /* ------------------------------------------------------------------ */
 /* 注册表                                                              */
 /* ------------------------------------------------------------------ */
@@ -606,6 +611,18 @@ func (a *App) routePlatformAPI(w http.ResponseWriter, r *http.Request, p Platfor
 		a.handleLoginCurrent(w, r, p)
 	case sub == "/login/claim" && method == http.MethodPost:
 		a.handleLoginClaim(w, r, p)
+	case sub == "/login/sms" && method == http.MethodPost:
+		sender, ok := p.(loginCodeSender)
+		if !ok {
+			writeErr(w, http.StatusNotFound, "not found")
+			return
+		}
+		out, err := sender.SendLoginCode(r.Context(), a, readJSONBody(r))
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
 	case sub == "/remove" && method == http.MethodPost:
 		a.handleRemove(w, r, p)
 	case sub == "/rename" && method == http.MethodPost:
