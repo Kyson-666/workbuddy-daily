@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,11 @@ const (
 	// dumateClientVersion 是内置兜底版本号（写死当前已知可用版本）。
 	// 拉取 latest.yml 成功时会覆盖它；拉取失败时回退到它或上次成功值。
 	dumateClientVersion = "1.0.103"
+
+	// dumateMinClientVersion 是最低可接受的客户端版本（带 riskContext 请求体时
+	// 上游放行的下界，实测 1.0.97 及以下仍会被 410105 拒绝）。
+	// 版本源异常回落到该下界以下时不采用拉到的值，按拉取失败路径回退兜底。
+	dumateMinClientVersion = "1.0.98"
 
 	// dumateVersionCacheTTL 是版本缓存有效期：24 小时。
 	dumateVersionCacheTTL = 24 * time.Hour
@@ -138,7 +144,40 @@ func fetchDumateVersion() (string, error) {
 	if !ok {
 		return "", fmt.Errorf("版本源内容里没找到 version 行: %q", truncate(string(raw), 120))
 	}
+	if compareDumateVersion(version, dumateMinClientVersion) < 0 {
+		// 版本源异常回落到最低可接受版本以下：不采用拉到的值，按拉取失败回退
+		// （调用方回退到上次成功值 / 兜底常量），不让签到失败。
+		return "", fmt.Errorf("版本源返回版本 %s 低于最低可接受版本 %s", version, dumateMinClientVersion)
+	}
 	return version, nil
+}
+
+// compareDumateVersion 按点分数字逐段比较两个版本号：段数不足按 0 补齐。
+// a < b 返回负数，a == b 返回 0，a > b 返回正数。版本串由 dumateVersionRe
+// 保证只含点分数字，这里只对每段做纯数字解析（非法段按 0 处理，保证不 panic）。
+func compareDumateVersion(a, b string) int {
+	as := strings.Split(a, ".")
+	bs := strings.Split(b, ".")
+	n := len(as)
+	if len(bs) > n {
+		n = len(bs)
+	}
+	for i := 0; i < n; i++ {
+		var sa, sb int
+		if i < len(as) {
+			sa, _ = strconv.Atoi(strings.TrimSpace(as[i]))
+		}
+		if i < len(bs) {
+			sb, _ = strconv.Atoi(strings.TrimSpace(bs[i]))
+		}
+		if sa != sb {
+			if sa < sb {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
 }
 
 // parseDumateVersion 从 latest.yml 文本里解析出版本号。

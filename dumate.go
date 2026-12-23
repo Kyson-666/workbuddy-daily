@@ -63,6 +63,13 @@ const (
 	cookieUserInfo  = "bce-user-info"
 	cookieAccountID = "bce-login-accountid"
 	cookieDispName  = "bce-login-display-name"
+
+	// 领取请求 riskContext 里的 banti 风控 SDK 固定 sak 常量（官方客户端里 let c="500d9b9f70"）。
+	dumateRiskJT = "500d9b9f70"
+
+	// 风控上下文可选的百度设备标识 cookie（有值才填入 riskContext.baiduid）。
+	cookieBaiduID      = "BAIDUID"
+	cookieBaiduIDBFESS = "BAIDUID_BFESS"
 )
 
 // dumateConsole 供单测指向假服务
@@ -210,6 +217,33 @@ func (a *App) dumateHeaders(cookies []dumateCookie) map[string]string {
 		"dumate-version":       dumateCurrentVersion(),
 		"X-Dumate-Client-Type": "desktop",
 	}
+}
+
+// dumateRiskContextBody 构造领取（POST loginBonus）请求体。
+//
+// 上游 410105 的真门槛不是版本号新旧，而是请求体是否带 riskContext 字段：
+// 不带该字段时上游只放行 1.0.98~1.0.103 版本白名单；带上该字段（哪怕空对象）后
+// 放行 1.0.98 以上的任意合法版本。结构对齐官方客户端（主进程反编译得到的真实结构）：
+//
+//	{app: "universe", js_env: "h5", jt: "500d9b9f70", z: "", oz: "", ver: <版本>, ua: <UA>, c?: <设备>, baiduid?: <BAIDUID>}
+//
+// 其中 z/oz 是 banti 风控 token，保持空字符串即可（实测空值能过闸门）；
+// c（设备 ID）与 baiduid 为可选字段，拿不到就整个省略，不填空字符串或 null，
+// 避免上游未来把空值判成异常。ver 与 dumate-version 头取同一来源（dumateCurrentVersion）。
+func dumateRiskContextBody(cookies []dumateCookie) map[string]any {
+	rc := map[string]any{
+		"app":    "universe",
+		"js_env": "h5",
+		"jt":     dumateRiskJT,
+		"z":      "",
+		"oz":     "",
+		"ver":    dumateCurrentVersion(),
+		"ua":     dumateUA,
+	}
+	if baiduid := firstNonEmpty(cookieValueOf(cookies, cookieBaiduID), cookieValueOf(cookies, cookieBaiduIDBFESS)); baiduid != "" && len(baiduid) <= 256 {
+		rc["baiduid"] = baiduid
+	}
+	return map[string]any{"riskContext": rc}
 }
 
 // dumateHasSession 登录判据：BDUSS 存在且 bce-user-info 存在。
@@ -367,10 +401,10 @@ func (a *App) dumateGetBonusInfo(ctx context.Context, cookies []dumateCookie) (*
 //
 // 上游对「重复签到」会返回失败文案（不同版本文案不一样），由调用方复读状态兜底。
 //
-// 410105（「您当前版本无法参加此活动」）：上游版本校验拒绝，不是 Cookie 失效。
+// 410105（「您当前版本无法参加此活动」）：上游版本/风控上下文校验拒绝，不是 Cookie 失效。
 // 命中后强制刷新客户端版本号（忽略缓存 TTL）并用新版本重发一次（仅重试一次，
-// 避免循环）；重试仍失败时返回明确指出「上游要求客户端版本」的错误，
-// 且不标记 token_dead（由调用方按普通 error 处理）。
+// 避免循环）；重试仍失败时返回明确指出成因的错误，且不标记 token_dead
+// （由调用方按普通 error 处理）。
 func (a *App) dumateClaimBonus(ctx context.Context, cookies []dumateCookie) (float64, error) {
 	gained, err := a.dumateClaimBonusOnce(ctx, cookies)
 	if err == nil || !isDumateVersionRejected(err) {
@@ -383,16 +417,17 @@ func (a *App) dumateClaimBonus(ctx context.Context, cookies []dumateCookie) (flo
 		return gained, nil
 	}
 	if isDumateVersionRejected(retryErr) {
-		// 重试仍被版本校验拒绝：明确告知是上游版本要求，不是登录态问题
-		return 0, fmt.Errorf("领取未成功：上游要求客户端版本（dumate-version 刷新后仍返回 410105）：%s", retryErr.Error())
+		// 重试仍被 410105 拒绝：成因可能是客户端版本，也可能是风控上下文校验
+		return 0, fmt.Errorf("领取未成功：上游以 410105 拒绝（客户端版本或风控上下文校验未通过，已刷新版本号重试一次仍失败）：%s", retryErr.Error())
 	}
 	return gained, retryErr
 }
 
-// dumateClaimBonusOnce 执行一次签到 POST。返回的 error 若命中版本拒绝，
+// dumateClaimBonusOnce 执行一次签到 POST。请求体带 riskContext（上游 410105 的
+// 真门槛，见 dumateRiskContextBody）；返回的 error 若命中版本拒绝，
 // 会以 errDumateVersionRejected 包装，供上层识别并触发刷新重试。
 func (a *App) dumateClaimBonusOnce(ctx context.Context, cookies []dumateCookie) (float64, error) {
-	res, err := doJSON(ctx, http.MethodPost, dumateConsole+epDumateLoginBonus, a.dumateHeaders(cookies), map[string]any{}, dumateTimeout)
+	res, err := doJSON(ctx, http.MethodPost, dumateConsole+epDumateLoginBonus, a.dumateHeaders(cookies), dumateRiskContextBody(cookies), dumateTimeout)
 	if err != nil {
 		return 0, err
 	}

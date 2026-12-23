@@ -53,6 +53,9 @@ type dumateUpstream struct {
 	infoStatus  int    // 非 0 时按该状态码回状态接口
 	mode        string // "" / "html" / "redirect"
 
+	claimBodyRaw []byte // 领取请求的原始 body（JSON 原文）
+	infoBodyRaw  []byte // 状态请求的原始 body（GET 应无 body）
+
 	markIssuedOnClaim bool // 领取调用时把 issued 翻 true（模拟别的设备抢先签了）
 	lastCSRF          string
 	lastXRW           string
@@ -72,6 +75,7 @@ func (u *dumateUpstream) handler(t *testing.T) http.HandlerFunc {
 		switch r.URL.Path {
 		case epDumateLoginBonusInfo:
 			u.infoCalls++
+			u.infoBodyRaw, _ = io.ReadAll(r.Body)
 			if r.Method != http.MethodGet {
 				t.Errorf("loginBonusInfo 应为 GET，收到 %s", r.Method)
 			}
@@ -117,6 +121,7 @@ func (u *dumateUpstream) handler(t *testing.T) http.HandlerFunc {
 			})
 		case epDumateLoginBonus:
 			u.claimCalls++
+			u.claimBodyRaw, _ = io.ReadAll(r.Body)
 			if r.Method != http.MethodPost {
 				t.Errorf("loginBonus 应为 POST，收到 %s", r.Method)
 			}
@@ -928,4 +933,157 @@ func TestDumateSigninProceedsWhenVersionSourceUnreachable(t *testing.T) {
 	if len(u.claimVersionHdrs) != 1 || u.claimVersionHdrs[0] != dumateClientVersion {
 		t.Fatalf("应使用兜底版本 %q 发请求，实得 %v", dumateClientVersion, u.claimVersionHdrs)
 	}
+}
+
+/* ------------------------------------------------------------------ */
+/* riskContext 请求体（410105 真门槛）                                   */
+/* ------------------------------------------------------------------ */
+
+// req 7：领取请求体必须带非 null 的 riskContext；状态查询（GET）不得带 body
+func TestDumateClaimRequestCarriesRiskContext(t *testing.T) {
+	app := newTestApp(t)
+	acct := dumateTestAccount()
+	mustNoErr(t, app.dumateAppend(acct))
+
+	_, restore := snapshotDumateVersionCache()
+	defer restore()
+
+	u := &dumateUpstream{issued: false, totalTimes: 1, totalPoints: 500}
+	defer withDumateUpstream(t, u)()
+
+	res := app.dumateSigninOne(context.Background(), acct, false)
+	if res.State != "checked" {
+		t.Fatalf("期望 checked，得到 %s（%s）", res.State, res.Msg)
+	}
+	if u.claimCalls != 1 {
+		t.Fatalf("应 1 次领取，实际 %d 次", u.claimCalls)
+	}
+
+	// GET 状态请求不得带 body
+	if len(u.infoBodyRaw) != 0 {
+		t.Fatalf("loginBonusInfo 是 GET，不应带 body，实得 %q", string(u.infoBodyRaw))
+	}
+
+	// 领取请求体必须存在 riskContext 键且值非 null
+	var body map[string]any
+	if err := json.Unmarshal(u.claimBodyRaw, &body); err != nil {
+		t.Fatalf("领取请求体不是合法 JSON: %v（%s）", err, string(u.claimBodyRaw))
+	}
+	rc, ok := body["riskContext"]
+	if !ok {
+		t.Fatalf("领取请求体缺少 riskContext 键: %s", string(u.claimBodyRaw))
+	}
+	if rc == nil {
+		t.Fatalf("riskContext 不能为 null: %s", string(u.claimBodyRaw))
+	}
+	rcMap, ok := rc.(map[string]any)
+	if !ok {
+		t.Fatalf("riskContext 应为对象，实得 %T: %s", rc, string(u.claimBodyRaw))
+	}
+	// 结构对齐官方客户端：固定字段照抄
+	if rcMap["app"] != "universe" || rcMap["js_env"] != "h5" || rcMap["jt"] != "500d9b9f70" {
+		t.Fatalf("riskContext 固定字段不对: %v", rcMap)
+	}
+	if rcMap["z"] != "" || rcMap["oz"] != "" {
+		t.Fatalf("z/oz 应保持空字符串: %v", rcMap)
+	}
+	if rcMap["ua"] != dumateUA {
+		t.Fatalf("riskContext.ua 应等于请求 UA，实得 %q", rcMap["ua"])
+	}
+	// 测试 cookie 里有 BAIDUID，应被填入；c（设备 ID）无来源应整个省略
+	if rcMap["baiduid"] != "baiduid-v" {
+		t.Fatalf("有 BAIDUID cookie 时应填 baiduid，实得 %v", rcMap["baiduid"])
+	}
+	if _, ok := rcMap["c"]; ok {
+		t.Fatalf("无设备 ID 时不应出现 c 键: %v", rcMap)
+	}
+}
+
+// req 8：riskContext.ver 与请求头 dumate-version 一致（同源 dumateCurrentVersion）
+func TestDumateClaimRiskContextVerMatchesHeader(t *testing.T) {
+	app := newTestApp(t)
+	acct := dumateTestAccount()
+	mustNoErr(t, app.dumateAppend(acct))
+
+	_, restore := snapshotDumateVersionCache()
+	defer restore()
+
+	// 锁定当前生效版本为 1.0.110（缓存未过期，不会触发拉取）
+	setDumateVersionCache("1.0.110", time.Now().Add(dumateVersionCacheTTL))
+
+	u := &dumateUpstream{issued: false, totalTimes: 1, totalPoints: 500}
+	defer withDumateUpstream(t, u)()
+
+	res := app.dumateSigninOne(context.Background(), acct, false)
+	if res.State != "checked" {
+		t.Fatalf("期望 checked，得到 %s（%s）", res.State, res.Msg)
+	}
+	if len(u.claimVersionHdrs) != 1 {
+		t.Fatalf("应有 1 次领取请求，实得 %d 次", len(u.claimVersionHdrs))
+	}
+
+	var body map[string]any
+	if err := json.Unmarshal(u.claimBodyRaw, &body); err != nil {
+		t.Fatalf("领取请求体不是合法 JSON: %v（%s）", err, string(u.claimBodyRaw))
+	}
+	rc, ok := body["riskContext"].(map[string]any)
+	if !ok {
+		t.Fatalf("riskContext 缺失或不是对象: %s", string(u.claimBodyRaw))
+	}
+	if ver, _ := rc["ver"].(string); ver != "1.0.110" {
+		t.Fatalf("riskContext.ver 应为 1.0.110，实得 %q", ver)
+	}
+	if u.claimVersionHdrs[0] != "1.0.110" {
+		t.Fatalf("dumate-version 头应为 1.0.110，实得 %q", u.claimVersionHdrs[0])
+	}
+	if ver, _ := rc["ver"].(string); ver != u.claimVersionHdrs[0] {
+		t.Fatalf("riskContext.ver=%q 应与 dumate-version 头 %q 一致", ver, u.claimVersionHdrs[0])
+	}
+}
+
+// req 9：版本下界保护 —— latest.yml 返回低于 dumateMinClientVersion 的版本时不采用，
+// 回退到兜底常量 / 上次成功值；返回合法新版本时正常采用
+func TestDumateVersionMinFloorGuard(t *testing.T) {
+	_, restore := snapshotDumateVersionCache()
+	defer restore()
+
+	// (a) 兜底常量场景：过期缓存 + 版本源返回 1.0.90（下界 1.0.98 以下）→ 不采用，回退兜底常量
+	setDumateVersionCache(dumateClientVersion, time.Time{})
+	_, restoreSrc := withDumateVersionSource(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "version: 1.0.90\nfiles:\n  - url: x\n")
+	})
+	if got := dumateCurrentVersion(); got != dumateClientVersion {
+		t.Fatalf("1.0.90 低于下界，应回退兜底常量 %q，实得 %q", dumateClientVersion, got)
+	}
+	restoreSrc()
+
+	// (b) 上次成功值场景：缓存里是 1.0.110 且过期，版本源仍返回 1.0.90 → 回退上次成功值
+	setDumateVersionCache("1.0.110", time.Time{})
+	_, restoreSrc = withDumateVersionSource(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "version: 1.0.90\nfiles:\n  - url: x\n")
+	})
+	if got := dumateCurrentVersion(); got != "1.0.110" {
+		t.Fatalf("1.0.90 低于下界，应回退上次成功值 1.0.110，实得 %q", got)
+	}
+	restoreSrc()
+
+	// (c) 边界值 1.0.98（等于下界）→ 正常采用
+	setDumateVersionCache(dumateClientVersion, time.Time{})
+	_, restoreSrc = withDumateVersionSource(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "version: 1.0.98\nfiles:\n  - url: x\n")
+	})
+	if got := dumateCurrentVersion(); got != "1.0.98" {
+		t.Fatalf("1.0.98 等于下界应正常采用，实得 %q", got)
+	}
+	restoreSrc()
+
+	// (d) 1.0.104（下界以上）→ 正常采用
+	setDumateVersionCache(dumateClientVersion, time.Time{})
+	_, restoreSrc = withDumateVersionSource(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "version: 1.0.104\nfiles:\n  - url: x\n")
+	})
+	if got := dumateCurrentVersion(); got != "1.0.104" {
+		t.Fatalf("1.0.104 高于下界应正常采用，实得 %q", got)
+	}
+	restoreSrc()
 }

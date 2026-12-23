@@ -2,6 +2,64 @@
 
 完整版本历史；README 只保留最近三个版本。
 
+### v1.1.5（2026-12-23）
+
+**修复 DuMate 签到被上游 410105 拒绝（真根因不是版本过旧，而是请求体缺 `riskContext`）。**
+
+- **根因（实网矩阵实测）**：上游 410105 的真门槛是请求体是否带 `riskContext` 字段——
+  不带（含 `null`）时上游只放行 `1.0.98`~`1.0.103` 版本白名单；带上（哪怕 `{}`）后放行
+  `1.0.98` 以上的任意合法版本。v1.1.2 只加了 `dumate-version` 头，v1.1.4 起自动拉
+  `latest.yml` 取 `1.0.104`（落在白名单外），于是必然 410105；410105 触发的版本强制刷新
+  恰好取到最新的白名单外版本，形成「刷新后仍 410105」的死局。
+- **修复**：领取（POST loginBonus）请求体带 `riskContext`，结构对齐官方客户端
+  `{app:"universe", js_env:"h5", jt:"500d9b9f70", z:"", oz:"", ver, ua, baiduid?}`；
+  `jt` 为 banti 风控 SDK 固定 sak，`z`/`oz` 风控 token 留空即可（实测能过闸门）。
+- **版本下界保护**：`latest.yml` 异常回落低于 `1.0.98` 时不采用拉到的值，走回退兜底，
+  避免上游发版把版本顶出白名单导致整体失效。
+- **验证**：Go 单测全绿（含反向验证：改坏 riskContext 后用例变红）；`z`/`oz` 留空为
+  当前实测口径，上游未来若校验非空需实现 banti SDK token 获取。
+
+### v1.1.4（2026-12-21）
+
+**Loomy 全面切到 v2 workspace 协议：修复「每日签到」语义与短信登录失效，新增 Cookie 粘贴登录。**
+
+- **修复短信登录 210105**：本机 Loomy 客户端 2.0.2 已弃用旧账号服务的短信链路（sendMsgCode/checkCode 必然返回 210105）。v1 短信登录已删除并给出明确提示；新版短信走 workspace 挑战链路（sms-challenges → 人机验证页 → sms-code → auth/login）。
+- **修复签到语义**：此前把 first-login（登录奖励）当每日签到、把真正的 daily-check-in 当可选尝试。现在统一走 v2：points-summary 幂等判断 → 未签才 daily-check-in，只认 dailyCheckIn.status=="claimed" && businessDate==今天 才算完成；first-login 每日最多一次、失败静默。余额解析为 permanent + daily。
+- **v2 认证**：token: <session> 头（或 Cookie），X-Loomy-Client: loomy-desktop/2.0.2；不再发 Authorization / loomy-version / macOS UA。旧账号服务（getPuKey / byPwd）保留用于密码登录与自动续期。
+- **登录方式**：控制台 Loomy 卡片改为「密码登录（推荐）/ 粘贴 Cookie（v2）/ 短信挑战（未实测）」，旧版粘贴 session 折叠保留。
+- **错误分类**：401→登录失效；409 FREE_REWARD_VERIFICATION_REQUIRED→提示需安全验证（不判失效、不写今日已签）；429→限流；其余按上游 error + code。脱敏改为按字段/头名上下文擦除。
+- 新增 LOOMY_API_BASE / LOOMY_CLIENT_IDENTITY；旧账号服务变量保留并注明用途。
+
+### v1.1.3（2026-12-21）
+
+**Loomy 支持手机号+密码 / 短信验证码登录，密码账号可自动续期。**
+
+- **账号服务协议层**：9 行 HMAC-SHA1 签名、RSA-PKCS1v15 密码加密、
+  `getPuKey` / `byPwd` / `sendMsgCode` / `checkCode` 四接口。签名与官方客户端实现
+  **逐字节比对通过**（覆盖 `!'()*`、中文、尾部斜杠、空 body、空 query 等边界）。
+- 控制台 Loomy 卡片提供「手机号+密码」与「短信验证码」两种方式，粘贴 session 折叠进「高级」，
+  老流程不变。新增 `POST /loomy/api/login/sms` 发码端点（注册表可选接口 `loginCodeSender`，
+  未实现的平台返回 404）。
+- **密码账号自动续期**：密码加密后存进账号，session 失效（`100002` / 401 / 403）时自动重登换 session。
+  短信账号不存密码，约 14 天后需重新登录（账号行会标注）。
+- 密码 / session / 密钥在错误文案与日志中统一擦除；`Account` 既有 JSON tag 未改动。
+- 平台注册表与签到逻辑未改动；原有 4 平台与粘贴 session 流程不受影响。
+
+### v1.1.2（2026-12-21）
+
+**新增 Loomy（讯飞）平台；修复 DuMate 被上游版本校验拒绝导致签到失败。**
+
+- **新增 Loomy 平台**：粘贴 session 登录（有效期 14 天），支持多账号（按 `userid` 去重）。
+  签到走 `POST /api/v1/points/first-login`（每日登录赠送），只读查余额走 `GET /api/v1/points/records`；
+  写操作不重试、只读可重试一次；`100002` 判登录失效、`100001`（上游接口未开放）判普通错误、不误标失效。
+  `points/daily-check-in` 实测上游返回「资源不存在」，仅作可选尝试且失败静默，不影响签到结论。
+- **修复 DuMate 签到被拒（重要）**：百度自 12-20 起在 `loginBonus` 上新增客户端版本校验，
+  缺版本头会返回 `410105`「您当前版本无法参加此活动，请更新成最新版本」。现在请求带
+  `dumate-version`（自动从官方更新源 `latest.yml` 取最新版，24 小时缓存，抓取失败回退内置值）
+  与 `X-Dumate-Client-Type: desktop`；遇 `410105` 会强制刷新版本号并重试一次。
+  **已在真实账号上验证恢复签到。**
+- 平台数 4 → 5；原有 Trae / WorkBuddy / Qoder / DuMate 的实现与测试未改动。
+
 ### v1.1.1（2026-12-03）
 
 **修复成长中心「派 Buddy 去X（0 小时后回）」的时长显示。**
