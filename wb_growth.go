@@ -16,7 +16,7 @@ import (
 /* ================================================================== */
 /* 模块三（可选）：WorkBuddy 成长中心自动领取                            */
 /*                                                                    */
-/* 设计约束（见 deliverables/wb-growth-design-2026-12-03.md）：          */
+/* 设计约束：                                                          */
 /*   1. 复用签到那一次 token/refresh 换来的 accessToken，不额外刷新；     */
 /*   2. 只在 WB_GROWTH_ENABLED=on 时执行，默认关闭；                     */
 /*   3. 任何失败都不修改签到的 LastState/LastMsg/LastOkDate；            */
